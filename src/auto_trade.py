@@ -1,0 +1,804 @@
+"""
+Phase 5：自動交易 — 模型推論 → 持倉差異計算 → 風控 → 下單
+===========================================================
+
+流程：
+    1. 讀取帳號（.env 或環境變數）
+    2. 查詢目前持倉 (Get_Normalized_User_Stocks)
+    3. 查詢帳戶資金 (Get_User_Account_Summary)
+    4. 執行 rank_latest 推論 → 取得 Top-K 候選清單
+    5. 計算目標持倉 vs 目前持倉差異：
+       - 需賣出：目前持有但不在 Top-K 的股票
+       - 需買入：Top-K 中尚未持有的股票
+    6. 風控檢查：
+       - 候選股數量不足 → 不交易
+       - 帳戶可用餘額不足 → 跳過
+       - 個股最大部位限制
+    7. 委託價計算
+       - V5：Stage 2 模型預測下一日 low/high
+       - fallback：最新日線/盤中 low/high
+    8. 先送賣單（釋放資金），再送買單
+    9. 輸出交易日誌
+
+用法（預設 dry-run，不送單）：
+    conda run --no-capture-output -n stock python src/auto_trade.py \\
+        --model-path models/v5_stage1_ranker_1000_current.pt \\
+        --top-k 5 --min-score 1.25 --max-stale-days 0 \\
+        --rebalance-budget 80000000
+
+確認後真正送單：
+    conda run --no-capture-output -n stock python src/auto_trade.py \\
+        --model-path models/v5_stage1_ranker_1000_current.pt \\
+        --top-k 5 --min-score 1.25 --max-stale-days 0 \\
+        --rebalance-budget 80000000 --execute
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import yfinance as yf
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "src"))
+sys.path.insert(0, str(ROOT_DIR))
+
+from stock_api.core import (  # noqa: E402
+    Buy_Stock,
+    Get_Normalized_User_Stocks,
+    Get_User_Account_Summary,
+    Sell_Stock,
+    UserHolding,
+)
+
+RAW_DIR       = ROOT_DIR / "data" / "raw_yahoo_1000"
+REPORT_DIR    = ROOT_DIR / "reports"
+LOG_DIR       = REPORT_DIR
+DEFAULT_PRICE_MODEL_PATH = ROOT_DIR / "models" / "v5_price_range.pt"
+
+# 虛擬平台交易成本
+COMMISSION_RATE = 0.001425   # 手續費 0.1425%（買賣皆收）
+MIN_COMMISSION  = 20         # 最低手續費 20 元
+TAX_RATE        = 0.003      # 證交稅 0.3%（僅賣出）
+LOT_SIZE        = 1000       # 1 張 = 1000 股
+
+# 價格跳動單位（台股合法報價）
+TICK_TABLE = [
+    (10,    0.01),
+    (50,    0.05),
+    (100,   0.10),
+    (500,   0.50),
+    (1000,  1.00),
+    (float("inf"), 5.00),
+]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger(__name__)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 價格工具
+# ══════════════════════════════════════════════════════════════════════
+
+def _tick_size(price: float) -> float:
+    """Return the legal tick size for a given price."""
+    for limit, tick in TICK_TABLE:
+        if price < limit:
+            return tick
+    return 5.0
+
+
+def floor_price(price: float) -> float:
+    """向下取至合法報價（買入委託）。"""
+    tick = _tick_size(price)
+    return math.floor(price / tick) * tick
+
+
+def ceil_price(price: float) -> float:
+    """向上取至合法報價（賣出委託）。"""
+    tick = _tick_size(price)
+    return math.ceil(price / tick) * tick
+
+
+def estimate_buy_cost(price_per_share: float, shares: int) -> float:
+    """估算買入總成本（含手續費）。"""
+    principal  = price_per_share * shares
+    commission = max(principal * COMMISSION_RATE, MIN_COMMISSION)
+    return principal + commission
+
+
+def estimate_sell_proceeds(price_per_share: float, shares: int) -> float:
+    """估算賣出實得金額（扣手續費＋稅）。"""
+    principal  = price_per_share * shares
+    commission = max(principal * COMMISSION_RATE, MIN_COMMISSION)
+    tax        = principal * TAX_RATE
+    return principal - commission - tax
+
+
+def holding_to_log_row(holding: UserHolding) -> dict[str, Any]:
+    """Serialize a normalized holding for JSON logs."""
+
+    return {
+        "stock_code": holding.stock_code,
+        "stock_name": holding.stock_name,
+        "shares": holding.shares,
+        "average_price": holding.average_price,
+    }
+
+
+def query_account_snapshot(account: str, password: str, label: str) -> dict[str, Any]:
+    """Query holdings and cash summary for audit logging."""
+
+    snapshot: dict[str, Any] = {
+        "label": label,
+        "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
+        "holdings": [],
+        "account_summary": {},
+        "errors": [],
+    }
+
+    try:
+        holdings = Get_Normalized_User_Stocks(account, password)
+        snapshot["holdings"] = [holding_to_log_row(h) for h in holdings]
+    except Exception as exc:
+        snapshot["errors"].append({
+            "source": "Get_Normalized_User_Stocks",
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+
+    try:
+        snapshot["account_summary"] = Get_User_Account_Summary(account, password)
+    except Exception as exc:
+        snapshot["errors"].append({
+            "source": "Get_User_Account_Summary",
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+
+    return snapshot
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 取得最新日線 high / low
+# ══════════════════════════════════════════════════════════════════════
+
+def _yahoo_ticker(code: str) -> str:
+    """轉換台股代號為 Yahoo Finance ticker（例：2330 → 2330.TW，6488 → 6488.TWO）。
+
+    查詢邏輯（依 stock_api/stock_symbol_map.json 的 type 欄位）：
+        TWSE / ETF → {code}.TW
+        OTC        → {code}.TWO
+        ESB        → {code}.TWO（興櫃，Yahoo 掛 .TWO）
+        找不到     → fallback {code}.TW
+    """
+    from stock_api.symbols import get_stock_info  # noqa: E402
+    try:
+        info = get_stock_info(code)
+        market = str(info.get("type", ""))
+    except (ValueError, KeyError):
+        market = ""
+    if market in {"OTC", "ESB"}:
+        return f"{code}.TWO"
+    return f"{code}.TW"
+
+
+
+def get_latest_ohlc(code: str, use_intraday: bool = False) -> dict[str, float | None]:
+    """取得最新日線（或盤中）high / low / close。
+
+    使用 yf.Ticker.history()（而非 yf.download）避免新版 yfinance MultiIndex 欄位問題。
+    """
+    ticker_sym = _yahoo_ticker(code)
+    try:
+        ticker = yf.Ticker(ticker_sym)
+        if use_intraday:
+            hist = ticker.history(period="1d", interval="1m")
+            if hist.empty:
+                raise ValueError("盤中資料為空")
+            return {
+                "high":  float(hist["High"].max()),
+                "low":   float(hist["Low"].min()),
+                "close": float(hist["Close"].iloc[-1]),
+                "source": "intraday_1m",
+            }
+        else:
+            hist = ticker.history(period="5d", interval="1d")
+            if hist.empty:
+                raise ValueError("日線資料為空")
+            latest = hist.iloc[-1]
+            return {
+                "high":  float(latest["High"]),
+                "low":   float(latest["Low"]),
+                "close": float(latest["Close"]),
+                "source": "daily",
+            }
+    except Exception as exc:
+        log.warning(f"  {code} OHLC 取得失敗：{exc}")
+        return {"high": None, "low": None, "close": None, "source": "error"}
+
+
+def get_v5_price_predictions(
+    model_path: Path,
+    raw_dir: Path,
+    processed_dir: Path | None,
+    stock_codes: set[str],
+) -> dict[str, dict[str, Any]]:
+    """Predict next-day low/high for selected codes with the V5 Stage 2 model."""
+
+    if not stock_codes:
+        return {}
+
+    import torch
+    from predict_price_range import latest_price_range_rows  # noqa: E402
+    from train_price_range import load_price_checkpoint  # noqa: E402
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _, checkpoint = load_price_checkpoint(model_path, device)
+    resolved_processed_dir = processed_dir
+    if resolved_processed_dir is None:
+        ckpt_pdir = checkpoint.get("processed_dir")
+        resolved_processed_dir = (
+            Path(ckpt_pdir)
+            if ckpt_pdir
+            else ROOT_DIR / "data" / "processed_yahoo_v4_1000"
+        )
+
+    rows, issues, _ = latest_price_range_rows(
+        raw_dir=raw_dir,
+        processed_dir=resolved_processed_dir,
+        model_path=model_path,
+        stock_codes=stock_codes,
+    )
+    if issues:
+        log.warning("V5 Stage 2 有 %d 檔價格預測失敗，將對該檔 fallback 至 Yahoo OHLC", len(issues))
+    predictions = {str(row["stock_code"]): row for row in rows}
+    log.info("V5 Stage 2 價格預測成功：%d / %d 檔", len(predictions), len(stock_codes))
+    return predictions
+
+
+def prediction_price_reference(
+    code: str,
+    side: str,
+    price_predictions: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Return a V5 predicted order-price reference for BUY/SELL if available."""
+
+    if not price_predictions:
+        return None
+    prediction = price_predictions.get(code)
+    if not prediction:
+        return None
+
+    if side == "BUY":
+        raw_price = prediction.get("pred_next_low")
+        source = "v5_price_model_next_low"
+        order_price = floor_price(float(raw_price)) if raw_price is not None else None
+    elif side == "SELL":
+        raw_price = prediction.get("pred_next_high")
+        source = "v5_price_model_next_high"
+        order_price = ceil_price(float(raw_price)) if raw_price is not None else None
+    else:
+        raise ValueError(f"未知 side：{side}")
+
+    if order_price is None or order_price <= 0:
+        return None
+    return {
+        "order_price": order_price,
+        "ohlc_source": source,
+        "price_reference": {
+            "stage": "v5_stage2",
+            "latest_date": prediction.get("latest_date"),
+            "close": prediction.get("close"),
+            "pred_next_low": prediction.get("pred_next_low"),
+            "pred_next_high": prediction.get("pred_next_high"),
+            "pred_next_low_return": prediction.get("pred_next_low_return"),
+            "pred_next_high_return": prediction.get("pred_next_high_return"),
+        },
+    }
+
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 推論：rank_latest wrapper
+# ══════════════════════════════════════════════════════════════════════
+
+def get_top_k_candidates(
+    model_path: Path,
+    top_k: int,
+    min_score: float | None,
+    max_stale_days: int | None,
+    raw_dir: Path,
+    processed_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """呼叫 rank_latest 邏輯，回傳通過門檻的 Top-K 候選清單。"""
+    import torch
+    from rank_latest import latest_rank_rows  # noqa: E402
+    from train_ranker import load_checkpoint   # noqa: E402
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _, checkpoint = load_checkpoint(model_path, device)
+
+    # 解析 processed_dir
+    _processed_dir = processed_dir
+    if _processed_dir is None:
+        ckpt_pdir = checkpoint.get("processed_dir")
+        _processed_dir = Path(ckpt_pdir) if ckpt_pdir else ROOT_DIR / "data" / "processed_yahoo"
+
+    rows, issues, _ = latest_rank_rows(raw_dir, _processed_dir, model_path)
+
+    if issues:
+        log.warning(f"  {len(issues)} 檔推論失敗，將跳過")
+
+    # 計算最新日期
+    latest_date_max = max((r["latest_date"] for r in rows), default=None)
+    min_allowed_date = None
+    if latest_date_max is not None and max_stale_days is not None:
+        min_allowed_date = (
+            pd.Timestamp(latest_date_max) - pd.Timedelta(days=max_stale_days)
+        ).date().isoformat()
+
+    candidates = []
+    for row in rows:
+        passes_score = (min_score is None or row["predicted_return_score"] >= min_score)
+        passes_fresh = (min_allowed_date is None or row["latest_date"] >= min_allowed_date)
+        if passes_score and passes_fresh:
+            candidates.append(row)
+        if len(candidates) >= top_k:
+            break
+
+    log.info(f"Top-K 候選：{len(candidates)} 檔（門檻 min_score={min_score}, max_stale_days={max_stale_days}）")
+    for c in candidates:
+        log.info(f"  Rank {c['rank']:3d}  {c['stock_code']}  score={c['predicted_return_score']:.4f}  date={c['latest_date']}")
+    return candidates
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 主要交易邏輯
+# ══════════════════════════════════════════════════════════════════════
+
+def plan_trades(
+    candidates: list[dict[str, Any]],
+    holdings: list[UserHolding],
+    available_balance: float,
+    rebalance_budget: float,
+    max_position_value: float,
+    use_intraday: bool,
+    price_predictions: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """計算需要賣出與買入的股票清單，回傳交易計畫。"""
+
+    target_codes  = {c["stock_code"] for c in candidates}
+    holding_codes = {h.stock_code: h for h in holdings}
+
+    # ── 賣出計畫：持有但不在 Top-K 的股票 ────────────────────────────
+    sell_plan: list[dict[str, Any]] = []
+    for code, holding in holding_codes.items():
+        if code not in target_codes:
+            price_ref = prediction_price_reference(code, "SELL", price_predictions)
+            if price_ref is None:
+                ohlc = get_latest_ohlc(code, use_intraday)
+                if ohlc["high"] is None:
+                    log.warning(f"  {code} 無法取得 high，跳過賣單")
+                    continue
+                order_price = ceil_price(ohlc["high"])
+                price_ref = {
+                    "order_price": order_price,
+                    "ohlc_source": ohlc["source"],
+                    "price_reference": {
+                        "stage": "yahoo_ohlc_fallback",
+                        "high": ohlc["high"],
+                        "low": ohlc["low"],
+                        "close": ohlc["close"],
+                    },
+                }
+            else:
+                order_price = float(price_ref["order_price"])
+            shares      = holding.shares * LOT_SIZE
+            proceeds    = estimate_sell_proceeds(order_price, shares)
+            sell_plan.append({
+                "action":       "SELL",
+                "stock_code":   code,
+                "shares_lots":  holding.shares,
+                "shares":       shares,
+                "order_price":  order_price,
+                "estimated_proceeds": proceeds,
+                "ohlc_source":  price_ref["ohlc_source"],
+                "price_reference": price_ref["price_reference"],
+                "reason":       "不在 Top-K，出清持倉",
+            })
+
+    estimated_sell_proceeds = sum(p["estimated_proceeds"] for p in sell_plan)
+
+    # ── 買入計畫：Top-K 中尚未持有的股票 ─────────────────────────────
+    new_targets = [c for c in candidates if c["stock_code"] not in holding_codes]
+    n_new       = len(new_targets)
+
+    budget_for_buy = min(
+        rebalance_budget,
+        available_balance + estimated_sell_proceeds,
+    )
+    per_stock_budget = (budget_for_buy / n_new) if n_new > 0 else 0
+
+    buy_plan: list[dict[str, Any]] = []
+    for cand in new_targets:
+        code = cand["stock_code"]
+        price_ref = prediction_price_reference(code, "BUY", price_predictions)
+        if price_ref is None:
+            ohlc = get_latest_ohlc(code, use_intraday)
+            if ohlc["low"] is None:
+                log.warning(f"  {code} 無法取得 low，跳過買單")
+                continue
+            order_price = floor_price(ohlc["low"])
+            price_ref = {
+                "order_price": order_price,
+                "ohlc_source": ohlc["source"],
+                "price_reference": {
+                    "stage": "yahoo_ohlc_fallback",
+                    "high": ohlc["high"],
+                    "low": ohlc["low"],
+                    "close": ohlc["close"],
+                },
+            }
+        else:
+            order_price = float(price_ref["order_price"])
+        if order_price <= 0:
+            log.warning(f"  {code} order_price={order_price}，跳過")
+            continue
+
+        # 計算張數（依 per_stock_budget 與 max_position_value 取較小值）
+        position_budget = min(per_stock_budget, max_position_value)
+        cost_per_lot    = estimate_buy_cost(order_price, LOT_SIZE)
+        lots            = int(position_budget // cost_per_lot)
+        if lots <= 0:
+            log.warning(f"  {code} 資金不足（需 {cost_per_lot:.0f}），跳過")
+            continue
+
+        total_cost = estimate_buy_cost(order_price, lots * LOT_SIZE)
+        buy_plan.append({
+            "action":        "BUY",
+            "stock_code":    code,
+            "shares_lots":   lots,
+            "shares":        lots * LOT_SIZE,
+            "order_price":   order_price,
+            "estimated_cost": total_cost,
+            "predicted_return_score": cand["predicted_return_score"],
+            "ohlc_source":   price_ref["ohlc_source"],
+            "price_reference": price_ref["price_reference"],
+            "reason":        f"Top-K score={cand['predicted_return_score']:.4f}",
+        })
+
+    return {
+        "sell_plan":  sell_plan,
+        "buy_plan":   buy_plan,
+        "budget_for_buy": budget_for_buy,
+        "estimated_sell_proceeds": estimated_sell_proceeds,
+    }
+
+
+def execute_trades(
+    trade_plan: dict[str, Any],
+    account: str,
+    password: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """依計畫執行賣出 → 買入，回傳執行結果。"""
+
+    results: list[dict[str, Any]] = []
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    # ── 先送賣單 ────────────────────────────────────────────────────
+    for item in trade_plan["sell_plan"]:
+        log.info(
+            "[%s] %s  %s  %d 張 @%.2f  預估入帳=%.0f",
+            "DRY-RUN" if dry_run else "EXECUTE",
+            item["action"],
+            item["stock_code"],
+            item["shares_lots"],
+            item["order_price"],
+            item["estimated_proceeds"],
+        )
+        success = None
+        if not dry_run:
+            success = Sell_Stock(
+                account,
+                password,
+                item["stock_code"],
+                item["shares_lots"],
+                item["order_price"],
+            )
+        results.append({**item, "success": success, "dry_run": dry_run, "timestamp": ts})
+
+    # ── 再送買單 ─────────────────────────────────────────────────────
+    for item in trade_plan["buy_plan"]:
+        log.info(
+            "[%s] %s  %s  %d 張 @%.2f  預估成本=%.0f",
+            "DRY-RUN" if dry_run else "EXECUTE",
+            item["action"],
+            item["stock_code"],
+            item["shares_lots"],
+            item["order_price"],
+            item["estimated_cost"],
+        )
+        success = None
+        if not dry_run:
+            success = Buy_Stock(
+                account,
+                password,
+                item["stock_code"],
+                item["shares_lots"],
+                item["order_price"],
+            )
+        results.append({**item, "success": success, "dry_run": dry_run, "timestamp": ts})
+
+    return {"timestamp": ts, "dry_run": dry_run, "results": results}
+
+
+# ══════════════════════════════════════════════════════════════════════
+# CLI
+# ══════════════════════════════════════════════════════════════════════
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Phase 5 自動交易：rank_latest → 持倉差異 → 風控 → 下單",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--model-path", type=Path,
+        default=ROOT_DIR / "models" / "v5_stage1_ranker_1000_current.pt",
+        help="Ranker checkpoint 路徑",
+    )
+    parser.add_argument("--raw-dir", type=Path, default=RAW_DIR)
+    parser.add_argument(
+        "--processed-dir", type=Path, default=None,
+        help="Processed parquet 目錄；None 時從 checkpoint 讀取",
+    )
+    parser.add_argument("--top-k", type=int, default=5, help="Top-K 選股數")
+    parser.add_argument(
+        "--min-score", type=float, default=1.25,
+        help="最低 ranker score 門檻（0 = 不過濾）",
+    )
+    parser.add_argument(
+        "--max-stale-days", type=int, default=0,
+        help="允許最新資料落後整體最大日期的日曆天數（0 = 必須為最新日）",
+    )
+    parser.add_argument(
+        "--min-candidates", type=int, default=1,
+        help="候選股數量不足此值時不交易（訊號不足保護）",
+    )
+    parser.add_argument(
+        "--rebalance-budget", type=float, default=80_000_000,
+        help="本次再平衡總預算（含現有持倉賣出後可用資金上限）",
+    )
+    parser.add_argument(
+        "--max-position-value", type=float, default=20_000_000,
+        help="單檔最大持倉市值（元）",
+    )
+    parser.add_argument(
+        "--intraday", action="store_true",
+        help="使用 Yahoo 盤中 1 分鐘資料取 high/low（適合盤中執行）",
+    )
+    parser.add_argument(
+        "--price-model-path",
+        type=Path,
+        default=DEFAULT_PRICE_MODEL_PATH,
+        help=(
+            "V5 Stage 2 price-range checkpoint；指定後用模型預測下一日 low/high "
+            "作為買賣限價來源。無法預測的個股才 fallback 至 Yahoo OHLC。"
+        ),
+    )
+    parser.add_argument(
+        "--price-raw-dir",
+        type=Path,
+        default=None,
+        help="V5 Stage 2 raw parquet 目錄；None 時沿用 --raw-dir",
+    )
+    parser.add_argument(
+        "--price-processed-dir",
+        type=Path,
+        default=None,
+        help="V5 Stage 2 processed parquet 目錄；None 時從 price checkpoint 讀取",
+    )
+    parser.add_argument(
+        "--execute", action="store_true",
+        help="真正送出 API 訂單（不加此參數為 dry-run 模式）",
+    )
+    parser.add_argument(
+        "--skip-post-trade-check", action="store_true",
+        help="實際送單後不重新查詢持倉與帳戶快照",
+    )
+    parser.add_argument(
+        "--log-output", type=Path, default=None,
+        help="交易日誌輸出路徑（預設：reports/auto_trade_TIMESTAMP.json）",
+    )
+    return parser
+
+
+def main() -> None:
+    """CLI entrypoint."""
+
+    load_dotenv(ROOT_DIR / ".env")
+    args = build_parser().parse_args()
+
+    # ── 讀取帳號密碼 ─────────────────────────────────────────────────
+    account  = os.environ.get("STOCK_API_ACCOUNT", "")
+    password = os.environ.get("STOCK_API_PASSWORD", "")
+    if not account or not password:
+        log.error("請在 .env 設定 STOCK_API_ACCOUNT 與 STOCK_API_PASSWORD")
+        sys.exit(1)
+
+    dry_run = not args.execute
+    mode_str = "DRY-RUN（不送單）" if dry_run else "EXECUTE（真實送單！）"
+    log.info("=" * 60)
+    log.info("Phase 5 自動交易開始  模式：%s", mode_str)
+    log.info("模型：%s", args.model_path)
+    log.info("Top-K=%d  min_score=%.2f  max_stale_days=%s  budget=%.0f",
+             args.top_k, args.min_score if args.min_score else 0,
+             args.max_stale_days, args.rebalance_budget)
+    if args.price_model_path:
+        log.info("V5 Stage 2 價格模型：%s", args.price_model_path)
+    log.info("=" * 60)
+
+    # ── 1. Top-K 推論 ─────────────────────────────────────────────────
+    candidates = get_top_k_candidates(
+        model_path       = args.model_path,
+        top_k            = args.top_k,
+        min_score        = args.min_score,
+        max_stale_days   = args.max_stale_days,
+        raw_dir          = args.raw_dir,
+        processed_dir    = args.processed_dir,
+    )
+
+    if len(candidates) < args.min_candidates:
+        log.warning(
+            "候選股數量 %d < min_candidates %d，本日不交易",
+            len(candidates),
+            args.min_candidates,
+        )
+        sys.exit(0)
+
+    # ── 2. 查詢帳戶 ──────────────────────────────────────────────────
+    log.info("查詢目前持倉...")
+    holdings = Get_Normalized_User_Stocks(account, password)
+    log.info("目前持倉：%d 檔", len(holdings))
+    for h in holdings:
+        log.info("  %s  %d 張  均價 %.2f", h.stock_code, h.shares, h.average_price or 0)
+
+    log.info("查詢帳戶資金...")
+    try:
+        account_summary = Get_User_Account_Summary(account, password)
+        available_balance = float(account_summary.get("available_balance", 0))
+        total_assets      = float(account_summary.get("total_assets", 0))
+        log.info("可用餘額：%.0f  資產總額：%.0f", available_balance, total_assets)
+    except Exception as exc:
+        log.warning("帳戶資金查詢失敗：%s  使用預設值 0", exc)
+        available_balance = 0.0
+        total_assets      = 0.0
+
+    # ── 3. 計算交易計畫 ──────────────────────────────────────────────
+    price_predictions: dict[str, dict[str, Any]] = {}
+    if args.price_model_path is not None:
+        target_codes = {str(c["stock_code"]) for c in candidates}
+        sell_candidate_codes = {
+            h.stock_code
+            for h in holdings
+            if h.stock_code not in target_codes
+        }
+        price_codes = target_codes | sell_candidate_codes
+        price_predictions = get_v5_price_predictions(
+            model_path=args.price_model_path,
+            raw_dir=args.price_raw_dir or args.raw_dir,
+            processed_dir=args.price_processed_dir,
+            stock_codes=price_codes,
+        )
+        for cand in candidates:
+            prediction = price_predictions.get(str(cand["stock_code"]))
+            if prediction:
+                cand["stage2_pred_next_low"] = prediction.get("pred_next_low")
+                cand["stage2_pred_next_high"] = prediction.get("pred_next_high")
+                cand["stage2_pred_next_low_return"] = prediction.get("pred_next_low_return")
+                cand["stage2_pred_next_high_return"] = prediction.get("pred_next_high_return")
+
+    log.info("計算交易計畫...")
+    trade_plan = plan_trades(
+        candidates         = candidates,
+        holdings           = holdings,
+        available_balance  = available_balance,
+        rebalance_budget   = args.rebalance_budget,
+        max_position_value = args.max_position_value,
+        use_intraday       = args.intraday,
+        price_predictions  = price_predictions,
+    )
+
+    log.info("賣出計畫：%d 筆  買入計畫：%d 筆",
+             len(trade_plan["sell_plan"]), len(trade_plan["buy_plan"]))
+
+    if not trade_plan["sell_plan"] and not trade_plan["buy_plan"]:
+        log.info("無需調整持倉，結束。")
+        sys.exit(0)
+
+    # ── 4. 執行交易 ──────────────────────────────────────────────────
+    execution_result = execute_trades(
+        trade_plan = trade_plan,
+        account    = account,
+        password   = password,
+        dry_run    = dry_run,
+    )
+
+    # ── 5. 送單後查詢快照 ────────────────────────────────────────────
+    post_trade_snapshot: dict[str, Any] | None = None
+    if dry_run:
+        log.info("Dry-run 模式：跳過送單後持倉/帳戶快照")
+    elif args.skip_post_trade_check:
+        log.info("已指定 --skip-post-trade-check，跳過送單後持倉/帳戶快照")
+    else:
+        log.info("送單後查詢持倉與帳戶快照...")
+        post_trade_snapshot = query_account_snapshot(
+            account,
+            password,
+            label="after_execute",
+        )
+        errors = post_trade_snapshot.get("errors", [])
+        if errors:
+            log.warning("送單後快照查詢有 %d 個錯誤，請檢查交易日誌", len(errors))
+        else:
+            after_holdings = post_trade_snapshot.get("holdings", [])
+            after_summary = post_trade_snapshot.get("account_summary", {})
+            log.info(
+                "送單後快照：持倉 %d 檔，可用餘額 %.0f，資產總額 %.0f",
+                len(after_holdings),
+                float(after_summary.get("available_balance", 0)),
+                float(after_summary.get("total_assets", 0)),
+            )
+
+    # ── 6. 輸出日誌 ──────────────────────────────────────────────────
+    ts = execution_result["timestamp"]
+    log_path = args.log_output or (LOG_DIR / f"auto_trade_{ts}.json")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    full_log = {
+        "timestamp":      ts,
+        "dry_run":        dry_run,
+        "model_path":     str(args.model_path),
+        "top_k":          args.top_k,
+        "min_score":      args.min_score,
+        "max_stale_days": args.max_stale_days,
+        "rebalance_budget": args.rebalance_budget,
+        "max_position_value": args.max_position_value,
+        "price_model_path": str(args.price_model_path) if args.price_model_path else None,
+        "price_raw_dir": str(args.price_raw_dir or args.raw_dir) if args.price_model_path else None,
+        "price_processed_dir": str(args.price_processed_dir) if args.price_processed_dir else None,
+        "available_balance": available_balance,
+        "total_assets":   total_assets,
+        "candidates":     candidates,
+        "holdings_before": [holding_to_log_row(h) for h in holdings],
+        "price_predictions": price_predictions,
+        "trade_plan":     trade_plan,
+        "execution":      execution_result,
+        "post_trade_snapshot": post_trade_snapshot,
+    }
+    log_path.write_text(
+        json.dumps(full_log, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    log.info("交易日誌已儲存：%s", log_path)
+    log.info("=" * 60)
+    log.info("完成！  模式：%s", mode_str)
+    log.info("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

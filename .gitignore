@@ -1,0 +1,93 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+api/
+secrets/
+config.local.*
+*.local.env
+*.pem
+*.key
+*.crt
+
+# Local assistant/editor metadata
+.agents/
+.codex/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python cache/build output
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Test, lint, and coverage output
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+.ipynb_checkpoints/
+
+# Training datasets and generated feature tables
+data/
+data_*/
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.npy
+*.npz
+*.xlsx
+*.xls
+
+# Model checkpoints and serialized artifacts
+models/
+checkpoints/
+artifacts/
+runs/
+outputs/
+*.keras
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.pkl
+*.pickle
+*.joblib
+
+# Generated reports, archives, and logs
+reports/
+archive/
+logs/
+*.log
+tmp/
+temp/
+.cache/
+
+# Keep source metadata eligible for commit
+!stock_api/stock_symbol_map.json
+
+# OS and office temp files
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+*.tmp
