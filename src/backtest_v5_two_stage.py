@@ -37,6 +37,7 @@ from backtest_ranker import (  # noqa: E402
 )
 from train_price_range import (  # noqa: E402
     DEFAULT_TARGET_CLIP,
+    EXTRA_META_COLUMNS,
     PROCESSED_DIR as PRICE_PROCESSED_DIR,
     load_price_checkpoint,
     load_price_range_data,
@@ -49,6 +50,8 @@ DEFAULT_RANKER_MODEL = ROOT_DIR / "models" / "v5_stage1_ranker_1000_current.pt"
 DEFAULT_PRICE_MODEL = ROOT_DIR / "models" / "v5_price_range.pt"
 DEFAULT_PROCESSED_DIR = ROOT_DIR / "data" / "processed_yahoo_v4_1000"
 DEFAULT_OUTPUT_PREFIX = "backtest_v5_two_stage_test_current_min18"
+ENTRY_PRICE_MODES = ("predicted_low", "close_limit", "hybrid")
+EXIT_PRICE_MODES = ("predicted_high", "close_limit", "market_on_exit")
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,22 @@ class V5BacktestConfig:
     min_score: float | None
     buy_limit_offset_pct: float
     sell_limit_offset_pct: float
+    entry_price_mode: str = "predicted_low"
+    exit_price_mode: str = "predicted_high"
+    exit_market_on_drop: bool = False
+    hybrid_entry_max_rank: int = 2
+    hybrid_entry_min_score: float | None = None
+    hybrid_entry_min_market_breadth5: float | None = None
+    hybrid_entry_min_market_ret20: float | None = None
+    min_expected_edge_pct: float = 0.0
+    min_predicted_range_pct: float = 0.0
+    min_vol_ma20: float = 0.0
+    min_volume_percentile: float = 0.0
+    max_entry_vol20: float | None = None
+    min_market_breadth5: float | None = None
+    min_market_ret20: float | None = None
+    exclude_zero_volume: bool = False
+    exclude_stale_close: bool = False
 
 
 @dataclass
@@ -96,6 +115,71 @@ def _as_timestamp(value: Any) -> pd.Timestamp:
     return pd.Timestamp(value)
 
 
+def _prediction_error_metrics(meta: pd.DataFrame) -> dict[str, float]:
+    """Summarize Stage 2 prediction error and limit fillability."""
+
+    if meta.empty:
+        return {
+            "samples": 0.0,
+            "low_mae_pct": 0.0,
+            "high_mae_pct": 0.0,
+            "range_mae_pct": 0.0,
+            "low_bias_pct": 0.0,
+            "high_bias_pct": 0.0,
+            "buy_limit_fill_rate": 0.0,
+            "sell_limit_fill_rate": 0.0,
+        }
+    low_error = meta["pred_next_low_return"].astype(float) - meta["next_low_return"].astype(float)
+    high_error = meta["pred_next_high_return"].astype(float) - meta["next_high_return"].astype(float)
+    return {
+        "samples": float(len(meta)),
+        "low_mae_pct": float(low_error.abs().mean()),
+        "high_mae_pct": float(high_error.abs().mean()),
+        "range_mae_pct": float(pd.concat([low_error.abs(), high_error.abs()]).mean()),
+        "low_bias_pct": float(low_error.mean()),
+        "high_bias_pct": float(high_error.mean()),
+        "buy_limit_fill_rate": float(meta["stage2_buy_fillable"].mean()),
+        "sell_limit_fill_rate": float(meta["stage2_sell_fillable"].mean()),
+    }
+
+
+def _estimate_stage2_bias(
+    pred: np.ndarray,
+    data_meta: pd.DataFrame,
+    split: str,
+) -> dict[str, Any]:
+    """Estimate additive return-space bias as pred - true."""
+
+    true_low = data_meta["next_low_return"].to_numpy(dtype=float)
+    true_high = data_meta["next_high_return"].to_numpy(dtype=float)
+    low_error = pred[:, 0].astype(float) - true_low
+    high_error = pred[:, 1].astype(float) - true_high
+    return {
+        "method": "bias_subtraction",
+        "source_split": split,
+        "samples": int(len(data_meta)),
+        "low_bias_pct": float(np.mean(low_error)) if len(low_error) else 0.0,
+        "high_bias_pct": float(np.mean(high_error)) if len(high_error) else 0.0,
+    }
+
+
+def _apply_stage2_calibration(
+    pred: np.ndarray,
+    calibration: dict[str, Any] | None,
+    strength: float,
+) -> np.ndarray:
+    """Subtract estimated Stage 2 bias from predicted low/high returns."""
+
+    if not calibration:
+        return pred
+    calibrated = pred.astype(float).copy()
+    low_bias = float(calibration.get("low_bias_pct", 0.0))
+    high_bias = float(calibration.get("high_bias_pct", 0.0))
+    calibrated[:, 0] = calibrated[:, 0] - strength * low_bias
+    calibrated[:, 1] = calibrated[:, 1] - strength * high_bias
+    return np.sort(calibrated, axis=1)
+
+
 def build_price_prediction_frame(
     model_path: Path,
     processed_dir: Path,
@@ -103,14 +187,25 @@ def build_price_prediction_frame(
     batch_size: int,
     target_clip: float | None,
     limit_stocks: int,
+    calibration_split: str | None = None,
+    manual_low_bias_pct: float | None = None,
+    manual_high_bias_pct: float | None = None,
+    calibration_strength: float = 1.0,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Load the Stage 2 checkpoint and predict historical next-day ranges."""
 
     if split not in {"train", "val", "test"}:
         raise ValueError("--split must be train, val, or test")
+    if calibration_split is not None and calibration_split not in {"train", "val", "test"}:
+        raise ValueError("--stage2-calibration-split must be train, val, or test")
+    if calibration_strength < 0:
+        raise ValueError("--stage2-calibration-strength must be non-negative")
+    if (manual_low_bias_pct is None) ^ (manual_high_bias_pct is None):
+        raise ValueError("manual Stage 2 calibration requires both low and high bias values")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, checkpoint = load_price_checkpoint(model_path, device)
+    checkpoint = dict(checkpoint)
     feature_cols: list[str] = list(checkpoint.get("feature_cols", []))
     if not feature_cols:
         raise ValueError(f"{model_path} is missing feature_cols metadata")
@@ -132,6 +227,27 @@ def build_price_prediction_frame(
     data = data_by_split[split]
     pred = predict_arrays(model, data, device, batch_size)
 
+    calibration: dict[str, Any] | None = None
+    if manual_low_bias_pct is not None and manual_high_bias_pct is not None:
+        calibration = {
+            "method": "manual_bias_subtraction",
+            "source_split": "manual",
+            "samples": None,
+            "low_bias_pct": float(manual_low_bias_pct),
+            "high_bias_pct": float(manual_high_bias_pct),
+        }
+    elif calibration_split is not None:
+        calibration_data = data_by_split[calibration_split]
+        calibration_pred = predict_arrays(model, calibration_data, device, batch_size)
+        calibration = _estimate_stage2_bias(
+            calibration_pred,
+            calibration_data.meta,
+            calibration_split,
+        )
+
+    raw_pred = pred.copy()
+    pred = _apply_stage2_calibration(pred, calibration, calibration_strength)
+
     meta = data.meta.copy()
     if meta.empty:
         return meta, checkpoint
@@ -139,15 +255,29 @@ def build_price_prediction_frame(
     meta["date"] = pd.to_datetime(meta["date"])
     meta["next_date"] = pd.to_datetime(meta["next_date"])
     meta["stock_code"] = meta["stock_code"].astype(str)
+    meta["raw_pred_next_low_return"] = raw_pred[:, 0]
+    meta["raw_pred_next_high_return"] = raw_pred[:, 1]
+    meta["raw_pred_next_low"] = meta["close"].astype(float) * (1.0 + raw_pred[:, 0])
+    meta["raw_pred_next_high"] = meta["close"].astype(float) * (1.0 + raw_pred[:, 1])
     meta["pred_next_low_return"] = pred[:, 0]
     meta["pred_next_high_return"] = pred[:, 1]
     meta["pred_next_low"] = meta["close"].astype(float) * (1.0 + pred[:, 0])
     meta["pred_next_high"] = meta["close"].astype(float) * (1.0 + pred[:, 1])
+    meta["stage2_calibrated"] = calibration is not None
     meta["stage2_buy_fillable"] = (
         meta["true_next_low"].astype(float) <= meta["pred_next_low"].astype(float)
     )
     meta["stage2_sell_fillable"] = (
         meta["true_next_high"].astype(float) >= meta["pred_next_high"].astype(float)
+    )
+    checkpoint["stage2_calibration"] = (
+        {
+            **calibration,
+            "strength": float(calibration_strength),
+            "target_split_metrics_after_calibration": _prediction_error_metrics(meta),
+        }
+        if calibration is not None
+        else None
     )
     return meta.sort_values(["date", "stock_code"]).reset_index(drop=True), checkpoint
 
@@ -168,12 +298,18 @@ def merge_stage_predictions(rank_df: pd.DataFrame, price_df: pd.DataFrame) -> pd
         "true_next_low",
         "true_next_high",
         "true_next_close",
+        "raw_pred_next_low_return",
+        "raw_pred_next_high_return",
+        "raw_pred_next_low",
+        "raw_pred_next_high",
         "pred_next_low_return",
         "pred_next_high_return",
         "pred_next_low",
         "pred_next_high",
+        "stage2_calibrated",
         "stage2_buy_fillable",
         "stage2_sell_fillable",
+        *EXTRA_META_COLUMNS,
     ]
     available_cols = [col for col in price_cols if col in price_df.columns]
     merged = rank.merge(
@@ -206,6 +342,230 @@ def _limit_from_prediction(price: float, side: str, offset_pct: float) -> float:
     raise ValueError(f"Unsupported side: {side}")
 
 
+def _row_float(row: Any, name: str) -> float | None:
+    """Read a finite float from an object row."""
+
+    if isinstance(row, pd.Series):
+        return _series_float(row, name)
+    value = getattr(row, name, None)
+    if value is None:
+        return None
+    try:
+        value_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value_float):
+        return None
+    return value_float
+
+
+def _series_float(row: pd.Series, name: str) -> float | None:
+    """Read a finite float from a Series-like row."""
+
+    value = row.get(name)
+    if value is None:
+        return None
+    try:
+        value_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value_float):
+        return None
+    return value_float
+
+
+def _has_active_trade_gates(config: V5BacktestConfig) -> bool:
+    """Return whether any optional V5.5 trade gate is active."""
+
+    return (
+        config.min_expected_edge_pct > 0
+        or config.min_predicted_range_pct > 0
+        or config.min_vol_ma20 > 0
+        or config.min_volume_percentile > 0
+        or config.max_entry_vol20 is not None
+        or config.min_market_breadth5 is not None
+        or config.min_market_ret20 is not None
+        or config.exclude_zero_volume
+        or config.exclude_stale_close
+    )
+
+
+def _trade_gate_reasons(row: pd.Series, config: V5BacktestConfig) -> list[str]:
+    """Return rejection reasons for one candidate under V5.5 trade gates."""
+
+    reasons: list[str] = []
+    pred_low = _series_float(row, "pred_next_low")
+    pred_high = _series_float(row, "pred_next_high")
+    close = _series_float(row, "close")
+
+    if config.min_expected_edge_pct > 0:
+        if pred_low is None or pred_high is None or pred_low <= 0:
+            reasons.append("missing_expected_edge")
+        else:
+            entry_reference = _entry_reference_price(row, config)[0]
+            if entry_reference is None:
+                reasons.append("missing_expected_edge")
+                return reasons
+            buy_limit = _limit_from_prediction(
+                entry_reference,
+                "BUY",
+                config.buy_limit_offset_pct,
+            )
+            after_cost_edge = (
+                pred_high / buy_limit
+                - 1.0
+                - BUY_FEE_RATE
+                - SELL_FEE_RATE
+                - SELL_TAX_RATE
+            )
+            if after_cost_edge < config.min_expected_edge_pct:
+                reasons.append("low_expected_edge")
+
+    if config.min_predicted_range_pct > 0:
+        if pred_low is None or pred_high is None or close is None or close <= 0:
+            reasons.append("missing_predicted_range")
+        else:
+            predicted_range = (pred_high - pred_low) / close
+            if predicted_range < config.min_predicted_range_pct:
+                reasons.append("narrow_predicted_range")
+
+    if config.min_vol_ma20 > 0:
+        vol_ma20 = _series_float(row, "vol_ma20")
+        if vol_ma20 is None or vol_ma20 < config.min_vol_ma20:
+            reasons.append("low_vol_ma20")
+
+    if config.min_volume_percentile > 0:
+        volume_percentile = _series_float(row, "vol_ratio_pct")
+        if volume_percentile is None or volume_percentile < config.min_volume_percentile:
+            reasons.append("low_volume_percentile")
+
+    if config.max_entry_vol20 is not None:
+        vol20 = _series_float(row, "vol20")
+        if vol20 is None or vol20 > config.max_entry_vol20:
+            reasons.append("high_entry_vol20")
+
+    if config.min_market_breadth5 is not None:
+        breadth = _series_float(row, "market_breadth5")
+        if breadth is None or breadth < config.min_market_breadth5:
+            reasons.append("weak_market_breadth5")
+
+    if config.min_market_ret20 is not None:
+        market_ret20 = _series_float(row, "market_ret20")
+        if market_ret20 is None or market_ret20 < config.min_market_ret20:
+            reasons.append("weak_market_ret20")
+
+    if config.exclude_zero_volume:
+        zero_volume = _series_float(row, "zero_volume_flag")
+        if zero_volume is not None and zero_volume >= 0.5:
+            reasons.append("zero_volume")
+
+    if config.exclude_stale_close:
+        stale_close = _series_float(row, "stale_close_flag")
+        if stale_close is not None and stale_close >= 0.5:
+            reasons.append("stale_close")
+
+    return reasons
+
+
+def _use_hybrid_close_entry(row: Any, config: V5BacktestConfig) -> bool:
+    """Return whether hybrid entry should use close-limit instead of predicted-low."""
+
+    rank = _row_float(row, "rank") if not isinstance(row, pd.Series) else _series_float(row, "rank")
+    score = _row_float(row, "score") if not isinstance(row, pd.Series) else _series_float(row, "score")
+    breadth = (
+        _row_float(row, "market_breadth5")
+        if not isinstance(row, pd.Series)
+        else _series_float(row, "market_breadth5")
+    )
+    market_ret20 = (
+        _row_float(row, "market_ret20")
+        if not isinstance(row, pd.Series)
+        else _series_float(row, "market_ret20")
+    )
+
+    rank_ok = (
+        config.hybrid_entry_max_rank > 0
+        and rank is not None
+        and rank <= config.hybrid_entry_max_rank
+    )
+    score_ok = (
+        config.hybrid_entry_min_score is not None
+        and score is not None
+        and score >= config.hybrid_entry_min_score
+    )
+    if not rank_ok and not score_ok:
+        return False
+    if (
+        config.hybrid_entry_min_market_breadth5 is not None
+        and (breadth is None or breadth < config.hybrid_entry_min_market_breadth5)
+    ):
+        return False
+    if (
+        config.hybrid_entry_min_market_ret20 is not None
+        and (market_ret20 is None or market_ret20 < config.hybrid_entry_min_market_ret20)
+    ):
+        return False
+    return True
+
+
+def _entry_reference_price(row: Any, config: V5BacktestConfig) -> tuple[float | None, str]:
+    """Return the buy reference price and price-mode label."""
+
+    if config.entry_price_mode == "predicted_low":
+        return _row_float(row, "pred_next_low"), "predicted_low"
+    if config.entry_price_mode == "close_limit":
+        return _row_float(row, "close"), "close_limit"
+    if config.entry_price_mode == "hybrid":
+        if _use_hybrid_close_entry(row, config):
+            return _row_float(row, "close"), "hybrid_close"
+        return _row_float(row, "pred_next_low"), "hybrid_predicted_low"
+    raise ValueError(f"Unsupported entry price mode: {config.entry_price_mode}")
+
+
+def _exit_reference_price(
+    row: Any | None,
+    reason: str,
+    config: V5BacktestConfig,
+) -> tuple[float | None, str, bool]:
+    """Return sell reference price, price-mode label, and whether it is market-like."""
+
+    if row is None:
+        return None, config.exit_price_mode, False
+    effective_mode = config.exit_price_mode
+    if config.exit_market_on_drop and reason == "dropped_from_topk":
+        effective_mode = "market_on_exit"
+
+    if effective_mode == "predicted_high":
+        return _row_float(row, "pred_next_high"), "predicted_high", False
+    if effective_mode == "close_limit":
+        return _row_float(row, "close"), "close_limit", False
+    if effective_mode == "market_on_exit":
+        return _row_float(row, "true_next_close"), "market_on_exit", True
+    raise ValueError(f"Unsupported exit price mode: {effective_mode}")
+
+
+def _apply_trade_gates(
+    target_df: pd.DataFrame,
+    config: V5BacktestConfig,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Filter target candidates with optional V5.5 trade gates."""
+
+    if target_df.empty or not _has_active_trade_gates(config):
+        return target_df, {}
+
+    keep_indices: list[Any] = []
+    reason_counts: dict[str, int] = {}
+    for index, row in target_df.iterrows():
+        reasons = _trade_gate_reasons(row, config)
+        if not reasons:
+            keep_indices.append(index)
+            continue
+        for reason in reasons:
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+
+    return target_df.loc[keep_indices].copy(), reason_counts
+
+
 def _order_base(
     signal_date: pd.Timestamp,
     next_date: pd.Timestamp,
@@ -229,6 +589,7 @@ def _order_base(
         "true_next_low": _round_or_none(getattr(row, "true_next_low", None), 4),
         "true_next_high": _round_or_none(getattr(row, "true_next_high", None), 4),
         "true_next_close": _round_or_none(getattr(row, "true_next_close", None), 4),
+        "price_mode": None,
     }
 
 
@@ -244,37 +605,55 @@ def _sell_order(
 
     next_date = _as_timestamp(getattr(row, "next_date", signal_date)) if row is not None else signal_date
     order = _order_base(signal_date, next_date, stock_code, "SELL", reason, row)
-    pred_high = getattr(row, "pred_next_high", None) if row is not None else None
     true_high = getattr(row, "true_next_high", None) if row is not None else None
+    reference_price, price_mode, is_market = _exit_reference_price(row, reason, config)
 
-    if pred_high is None or not math.isfinite(float(pred_high)):
-        order.update({"filled": False, "shares": position.shares, "limit_price": None})
+    if reference_price is None or not math.isfinite(float(reference_price)):
+        order.update(
+            {
+                "filled": False,
+                "shares": position.shares,
+                "limit_price": None,
+                "price_mode": price_mode,
+            }
+        )
         return 0.0, order, None
 
-    limit_price = _limit_from_prediction(float(pred_high), "SELL", config.sell_limit_offset_pct)
-    filled = (
-        true_high is not None
-        and math.isfinite(float(true_high))
-        and float(true_high) >= limit_price
-    )
+    if is_market:
+        limit_price = float(reference_price)
+        execution_price = limit_price
+        filled = True
+    else:
+        limit_price = _limit_from_prediction(
+            float(reference_price),
+            "SELL",
+            config.sell_limit_offset_pct,
+        )
+        execution_price = limit_price
+        filled = (
+            true_high is not None
+            and math.isfinite(float(true_high))
+            and float(true_high) >= limit_price
+        )
     order.update(
         {
             "filled": bool(filled),
             "shares": position.shares,
-            "limit_price": round(limit_price, 4),
+            "limit_price": None if is_market else round(limit_price, 4),
+            "price_mode": price_mode,
         }
     )
     if not filled:
         return 0.0, order, None
 
-    gross = position.shares * limit_price
+    gross = position.shares * execution_price
     costs = gross * (SELL_FEE_RATE + SELL_TAX_RATE)
     proceeds = gross - costs
     pnl = proceeds - position.shares * position.avg_cost
     trade = {
         **order,
         "date": next_date,
-        "price": round(limit_price, 4),
+        "price": round(execution_price, 4),
         "amount": round(proceeds, 2),
         "pnl": round(pnl, 2),
         "entry_signal_date": position.entry_signal_date,
@@ -297,16 +676,24 @@ def _buy_order(
     next_date = _as_timestamp(getattr(row, "next_date", signal_date))
     stock_code = str(row.stock_code)
     order = _order_base(signal_date, next_date, stock_code, "BUY", "topk_rebalance", row)
-    pred_low = getattr(row, "pred_next_low", None)
     true_low = getattr(row, "true_next_low", None)
+    reference_price, price_mode = _entry_reference_price(row, config)
 
-    if pred_low is None or not math.isfinite(float(pred_low)):
-        order.update({"filled": False, "shares": 0, "limit_price": None})
+    if reference_price is None or not math.isfinite(float(reference_price)):
+        order.update(
+            {"filled": False, "shares": 0, "limit_price": None, "price_mode": price_mode}
+        )
         return cash, None, order, None
 
-    limit_price = _limit_from_prediction(float(pred_low), "BUY", config.buy_limit_offset_pct)
+    limit_price = _limit_from_prediction(
+        float(reference_price),
+        "BUY",
+        config.buy_limit_offset_pct,
+    )
     if limit_price <= 0:
-        order.update({"filled": False, "shares": 0, "limit_price": None})
+        order.update(
+            {"filled": False, "shares": 0, "limit_price": None, "price_mode": price_mode}
+        )
         return cash, None, order, None
 
     target_value = min(
@@ -327,6 +714,7 @@ def _buy_order(
             "filled": bool(filled),
             "shares": shares,
             "limit_price": round(limit_price, 4),
+            "price_mode": price_mode,
         }
     )
     if not filled:
@@ -361,9 +749,13 @@ def _mark_prices(day_df: pd.DataFrame, last_prices: dict[str, float]) -> None:
         return
     for row in day_df.itertuples(index=False):
         next_close = getattr(row, "true_next_close", None)
-        if next_close is None or not math.isfinite(float(next_close)):
+        try:
+            next_close_float = float(next_close)
+        except (TypeError, ValueError):
             continue
-        last_prices[str(row.stock_code)] = float(next_close)
+        if not math.isfinite(next_close_float):
+            continue
+        last_prices[str(row.stock_code)] = next_close_float
 
 
 def _holdings_value(
@@ -393,6 +785,13 @@ def run_v5_backtest(
     equity_rows: list[dict[str, Any]] = []
     order_rows: list[dict[str, Any]] = []
     trade_rows: list[dict[str, Any]] = []
+    gate_stats: dict[str, Any] = {
+        "active": _has_active_trade_gates(config),
+        "candidate_rows": 0,
+        "passed_rows": 0,
+        "rejected_rows": 0,
+        "reason_counts": {},
+    }
 
     for day_index, (signal_date, day_df) in enumerate(signal_df.groupby("date", sort=True)):
         signal_date = pd.Timestamp(signal_date)
@@ -409,6 +808,14 @@ def run_v5_backtest(
         target_df = day_df.head(min(config.top_k, len(day_df)))
         if config.min_score is not None:
             target_df = target_df[target_df["score"] >= config.min_score]
+        pre_gate_count = int(len(target_df))
+        target_df, gate_reason_counts = _apply_trade_gates(target_df, config)
+        gate_stats["candidate_rows"] += pre_gate_count
+        gate_stats["passed_rows"] += int(len(target_df))
+        gate_stats["rejected_rows"] += pre_gate_count - int(len(target_df))
+        for reason, count in gate_reason_counts.items():
+            reason_counts = gate_stats["reason_counts"]
+            reason_counts[reason] = int(reason_counts.get(reason, 0)) + int(count)
         target_codes = set(target_df["stock_code"].astype(str).tolist())
 
         if do_rebalance:
@@ -491,6 +898,7 @@ def run_v5_backtest(
                 "filled": True,
                 "shares": position.shares,
                 "limit_price": None,
+                "price_mode": "final_close",
                 "price": round(final_price, 4),
                 "amount": round(proceeds, 2),
                 "pnl": round(pnl, 2),
@@ -511,7 +919,7 @@ def run_v5_backtest(
     equity_curve = pd.DataFrame(equity_rows)
     orders = pd.DataFrame(order_rows)
     trades = pd.DataFrame(trade_rows)
-    summary = build_summary(signal_df, equity_curve, orders, trades, config)
+    summary = build_summary(signal_df, equity_curve, orders, trades, config, gate_stats)
     return equity_curve, orders, trades, summary
 
 
@@ -526,13 +934,25 @@ def _fill_metrics(orders: pd.DataFrame) -> dict[str, Any]:
             "sell_orders": 0,
             "sell_fills": 0,
             "sell_fill_rate": 0.0,
+            "market_sell_orders": 0,
             "missing_stage2_orders": 0,
         }
 
-    limit_orders = orders[orders["limit_price"].notna()].copy()
-    buy = limit_orders[limit_orders["side"] == "BUY"]
-    sell = limit_orders[limit_orders["side"] == "SELL"]
-    missing = orders[orders["limit_price"].isna()]
+    buy = orders[orders["side"] == "BUY"]
+    sell = orders[orders["side"] == "SELL"]
+    market_sell = (
+        sell[sell["price_mode"].astype(str) == "market_on_exit"]
+        if "price_mode" in sell.columns
+        else pd.DataFrame()
+    )
+    known_market_modes = {"market_on_exit"}
+    if "price_mode" in orders.columns:
+        missing = orders[
+            orders["limit_price"].isna()
+            & ~orders["price_mode"].astype(str).isin(known_market_modes)
+        ]
+    else:
+        missing = orders[orders["limit_price"].isna()]
     return {
         "buy_orders": int(len(buy)),
         "buy_fills": int(buy["filled"].sum()) if not buy.empty else 0,
@@ -544,6 +964,7 @@ def _fill_metrics(orders: pd.DataFrame) -> dict[str, Any]:
         "sell_fill_rate": (
             round(float(sell["filled"].mean()), 6) if not sell.empty else 0.0
         ),
+        "market_sell_orders": int(len(market_sell)),
         "missing_stage2_orders": int(len(missing)),
     }
 
@@ -573,6 +994,7 @@ def build_summary(
     orders: pd.DataFrame,
     trades: pd.DataFrame,
     config: V5BacktestConfig,
+    gate_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON summary for a backtest run."""
 
@@ -607,6 +1029,14 @@ def build_summary(
                 else 0.0
             ),
         },
+        "trade_gate_summary": gate_stats
+        or {
+            "active": False,
+            "candidate_rows": 0,
+            "passed_rows": 0,
+            "rejected_rows": 0,
+            "reason_counts": {},
+        },
         "period": {
             "start": str(unique_dates.iloc[0].date()) if not unique_dates.empty else None,
             "end": str(unique_dates.iloc[-1].date()) if not unique_dates.empty else None,
@@ -623,6 +1053,22 @@ def build_summary(
             "min_score": config.min_score,
             "buy_limit_offset_pct": config.buy_limit_offset_pct,
             "sell_limit_offset_pct": config.sell_limit_offset_pct,
+            "entry_price_mode": config.entry_price_mode,
+            "exit_price_mode": config.exit_price_mode,
+            "exit_market_on_drop": config.exit_market_on_drop,
+            "hybrid_entry_max_rank": config.hybrid_entry_max_rank,
+            "hybrid_entry_min_score": config.hybrid_entry_min_score,
+            "hybrid_entry_min_market_breadth5": config.hybrid_entry_min_market_breadth5,
+            "hybrid_entry_min_market_ret20": config.hybrid_entry_min_market_ret20,
+            "min_expected_edge_pct": config.min_expected_edge_pct,
+            "min_predicted_range_pct": config.min_predicted_range_pct,
+            "min_vol_ma20": config.min_vol_ma20,
+            "min_volume_percentile": config.min_volume_percentile,
+            "max_entry_vol20": config.max_entry_vol20,
+            "min_market_breadth5": config.min_market_breadth5,
+            "min_market_ret20": config.min_market_ret20,
+            "exclude_zero_volume": config.exclude_zero_volume,
+            "exclude_stale_close": config.exclude_stale_close,
         },
     }
 
@@ -647,9 +1093,126 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-score", type=float, default=1.8)
     parser.add_argument("--buy-limit-offset-pct", type=float, default=0.0)
     parser.add_argument("--sell-limit-offset-pct", type=float, default=0.0)
+    parser.add_argument(
+        "--entry-price-mode",
+        choices=ENTRY_PRICE_MODES,
+        default="predicted_low",
+        help="V5.6.1 entry policy: predicted low, previous close limit, or hybrid.",
+    )
+    parser.add_argument(
+        "--exit-price-mode",
+        choices=EXIT_PRICE_MODES,
+        default="predicted_high",
+        help="V5.6.1 exit policy: predicted high, previous close limit, or next close.",
+    )
+    parser.add_argument(
+        "--exit-market-on-drop",
+        action="store_true",
+        help="Use next-close market-like exits when a held stock drops out of Top-K.",
+    )
+    parser.add_argument(
+        "--hybrid-entry-max-rank",
+        type=int,
+        default=2,
+        help="Hybrid entry uses close-limit for ranks up to this value.",
+    )
+    parser.add_argument(
+        "--hybrid-entry-min-score",
+        type=float,
+        default=None,
+        help="Hybrid entry also uses close-limit when score is at least this value.",
+    )
+    parser.add_argument(
+        "--hybrid-entry-min-market-breadth5",
+        type=float,
+        default=None,
+        help="Optional market-breadth floor for hybrid close-limit entries.",
+    )
+    parser.add_argument(
+        "--hybrid-entry-min-market-ret20",
+        type=float,
+        default=None,
+        help="Optional market 20-day return floor for hybrid close-limit entries.",
+    )
+    parser.add_argument(
+        "--min-expected-edge-pct",
+        type=float,
+        default=0.0,
+        help="V5.5 gate: minimum predicted high/buy-limit edge after costs.",
+    )
+    parser.add_argument(
+        "--min-predicted-range-pct",
+        type=float,
+        default=0.0,
+        help="V5.5 gate: minimum predicted high-low range divided by close.",
+    )
+    parser.add_argument(
+        "--min-vol-ma20",
+        type=float,
+        default=0.0,
+        help="V5.5 gate: minimum 20-day average capacity.",
+    )
+    parser.add_argument(
+        "--min-volume-percentile",
+        type=float,
+        default=0.0,
+        help="V5.5 gate: minimum same-day vol_ratio percentile from V5.4 features.",
+    )
+    parser.add_argument(
+        "--max-entry-vol20",
+        type=float,
+        default=None,
+        help="V5.5 gate: maximum 20-day return volatility for new targets.",
+    )
+    parser.add_argument(
+        "--min-market-breadth5",
+        type=float,
+        default=None,
+        help="V5.5 gate: minimum V5.4 5-day market breadth.",
+    )
+    parser.add_argument(
+        "--min-market-ret20",
+        type=float,
+        default=None,
+        help="V5.5 gate: minimum V5.4 20-day market return.",
+    )
+    parser.add_argument(
+        "--exclude-zero-volume",
+        action="store_true",
+        help="V5.5 gate: reject candidates with zero-volume flag.",
+    )
+    parser.add_argument(
+        "--exclude-stale-close",
+        action="store_true",
+        help="V5.5 gate: reject candidates with stale-close flag.",
+    )
     parser.add_argument("--batch-size", type=int, default=2048)
     parser.add_argument("--target-clip", type=float, default=None)
     parser.add_argument("--limit-stocks", type=int, default=0)
+    parser.add_argument(
+        "--stage2-calibration-split",
+        choices=["train", "val", "test"],
+        default=None,
+        help="Estimate Stage 2 low/high return bias from this split and subtract it.",
+    )
+    parser.add_argument(
+        "--stage2-low-bias-pct",
+        type=float,
+        default=None,
+        help="Manual Stage 2 low-return bias to subtract; requires high bias too.",
+    )
+    parser.add_argument(
+        "--stage2-high-bias-pct",
+        type=float,
+        default=None,
+        help="Manual Stage 2 high-return bias to subtract; requires low bias too.",
+    )
+    parser.add_argument(
+        "--stage2-calibration-strength",
+        type=float,
+        default=1.0,
+        help="Multiplier for Stage 2 bias subtraction.",
+    )
     parser.add_argument("--output-prefix", default=DEFAULT_OUTPUT_PREFIX)
     return parser
 
@@ -670,6 +1233,27 @@ def main() -> None:
         raise ValueError("--max-position-pct must be between 0 and 1")
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be greater than 0")
+    if args.stage2_calibration_strength < 0:
+        raise ValueError("--stage2-calibration-strength must be non-negative")
+    if args.min_expected_edge_pct < 0:
+        raise ValueError("--min-expected-edge-pct must be non-negative")
+    if args.min_predicted_range_pct < 0:
+        raise ValueError("--min-predicted-range-pct must be non-negative")
+    if args.min_vol_ma20 < 0:
+        raise ValueError("--min-vol-ma20 must be non-negative")
+    if not 0 <= args.min_volume_percentile <= 1:
+        raise ValueError("--min-volume-percentile must be between 0 and 1")
+    if args.max_entry_vol20 is not None and args.max_entry_vol20 <= 0:
+        raise ValueError("--max-entry-vol20 must be greater than 0")
+    if args.min_market_breadth5 is not None and not 0 <= args.min_market_breadth5 <= 1:
+        raise ValueError("--min-market-breadth5 must be between 0 and 1")
+    if args.hybrid_entry_max_rank < 0:
+        raise ValueError("--hybrid-entry-max-rank must be non-negative")
+    if (
+        args.hybrid_entry_min_market_breadth5 is not None
+        and not 0 <= args.hybrid_entry_min_market_breadth5 <= 1
+    ):
+        raise ValueError("--hybrid-entry-min-market-breadth5 must be between 0 and 1")
 
     rank_df, rank_checkpoint = build_ranker_prediction_frame(
         args.ranker_model_path,
@@ -683,6 +1267,10 @@ def main() -> None:
         args.batch_size,
         args.target_clip,
         args.limit_stocks,
+        calibration_split=args.stage2_calibration_split,
+        manual_low_bias_pct=args.stage2_low_bias_pct,
+        manual_high_bias_pct=args.stage2_high_bias_pct,
+        calibration_strength=args.stage2_calibration_strength,
     )
     signal_df = merge_stage_predictions(rank_df, price_df)
     config = V5BacktestConfig(
@@ -695,6 +1283,22 @@ def main() -> None:
         min_score=args.min_score,
         buy_limit_offset_pct=args.buy_limit_offset_pct,
         sell_limit_offset_pct=args.sell_limit_offset_pct,
+        entry_price_mode=args.entry_price_mode,
+        exit_price_mode=args.exit_price_mode,
+        exit_market_on_drop=args.exit_market_on_drop,
+        hybrid_entry_max_rank=args.hybrid_entry_max_rank,
+        hybrid_entry_min_score=args.hybrid_entry_min_score,
+        hybrid_entry_min_market_breadth5=args.hybrid_entry_min_market_breadth5,
+        hybrid_entry_min_market_ret20=args.hybrid_entry_min_market_ret20,
+        min_expected_edge_pct=args.min_expected_edge_pct,
+        min_predicted_range_pct=args.min_predicted_range_pct,
+        min_vol_ma20=args.min_vol_ma20,
+        min_volume_percentile=args.min_volume_percentile,
+        max_entry_vol20=args.max_entry_vol20,
+        min_market_breadth5=args.min_market_breadth5,
+        min_market_ret20=args.min_market_ret20,
+        exclude_zero_volume=args.exclude_zero_volume,
+        exclude_stale_close=args.exclude_stale_close,
     )
     equity_curve, orders, trades, summary = run_v5_backtest(signal_df, config)
     summary["model_paths"] = {
@@ -712,6 +1316,7 @@ def main() -> None:
             "target_mode": rank_checkpoint.get("target_mode"),
             "window_mode": rank_checkpoint.get("window_mode"),
             "sample_filters": rank_checkpoint.get("sample_filters"),
+            "target_config": rank_checkpoint.get("target_config"),
             "feature_version": rank_checkpoint.get("feature_version"),
             "train_splits": rank_checkpoint.get("train_splits"),
         },
@@ -721,6 +1326,7 @@ def main() -> None:
             "target": price_checkpoint.get("target"),
             "feature_version": price_checkpoint.get("feature_version"),
             "train_splits": price_checkpoint.get("train_splits"),
+            "stage2_calibration": price_checkpoint.get("stage2_calibration"),
         },
     }
 

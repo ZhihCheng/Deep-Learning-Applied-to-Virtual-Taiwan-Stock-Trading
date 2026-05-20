@@ -4,21 +4,27 @@ Phase 5：自動交易 — 模型推論 → 持倉差異計算 → 風控 → �
 
 流程：
     1. 讀取帳號（.env 或環境變數）
-    2. 查詢目前持倉 (Get_Normalized_User_Stocks)
-    3. 查詢帳戶資金 (Get_User_Account_Summary)
-    4. 執行 rank_latest 推論 → 取得 Top-K 候選清單
-    5. 計算目標持倉 vs 目前持倉差異：
+    2. [選用] --auto-refresh：根據現在台北時間自動判斷資料截止日，
+       更新 raw Yahoo 日線並重算 19 特徵後再執行推論。
+       時間規則：
+         - 09:00 前（盤前）→ 使用前一個交易日收盤資料
+         - 09:00 ~ 16:00（盤中）→ 使用前一個交易日（今日尚未收盤）
+         - 16:00 後（收盤後）→ 使用今日收盤資料
+    3. 查詢目前持倉 (Get_Normalized_User_Stocks)
+    4. 查詢帳戶資金 (Get_User_Account_Summary)
+    5. 執行 rank_latest 推論 → 取得 Top-K 候選清單
+    6. 計算目標持倉 vs 目前持倉差異：
        - 需賣出：目前持有但不在 Top-K 的股票
        - 需買入：Top-K 中尚未持有的股票
-    6. 風控檢查：
+    7. 風控檢查：
        - 候選股數量不足 → 不交易
        - 帳戶可用餘額不足 → 跳過
        - 個股最大部位限制
-    7. 委託價計算
+    8. 委託價計算
        - V5：Stage 2 模型預測下一日 low/high
        - fallback：最新日線/盤中 low/high
-    8. 先送賣單（釋放資金），再送買單
-    9. 輸出交易日誌
+    9. 先送賣單（釋放資金），再送買單
+   10. 輸出交易日誌
 
 用法（預設 dry-run，不送單）：
     conda run --no-capture-output -n stock python src/auto_trade.py \\
@@ -26,11 +32,19 @@ Phase 5：自動交易 — 模型推論 → 持倉差異計算 → 風控 → �
         --top-k 5 --min-score 1.25 --max-stale-days 0 \\
         --rebalance-budget 80000000
 
+開盤前自動更新資料並 dry-run（推薦的每日使用方式）：
+    conda run --no-capture-output -n stock python src/auto_trade.py \\
+        --auto-refresh \\
+        --model-path models/v5_stage1_ranker_1000_current.pt \\
+        --top-k 5 --min-score 1.8 --max-stale-days 0 \\
+        --rebalance-budget 80000000
+
 確認後真正送單：
     conda run --no-capture-output -n stock python src/auto_trade.py \\
+        --auto-refresh --execute \\
         --model-path models/v5_stage1_ranker_1000_current.pt \\
-        --top-k 5 --min-score 1.25 --max-stale-days 0 \\
-        --rebalance-budget 80000000 --execute
+        --top-k 5 --min-score 1.8 --max-stale-days 0 \\
+        --rebalance-budget 80000000
 """
 
 from __future__ import annotations
@@ -41,9 +55,10 @@ import logging
 import math
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
@@ -65,6 +80,13 @@ RAW_DIR       = ROOT_DIR / "data" / "raw_yahoo_1000"
 REPORT_DIR    = ROOT_DIR / "reports"
 LOG_DIR       = REPORT_DIR
 DEFAULT_PRICE_MODEL_PATH = ROOT_DIR / "models" / "v5_price_range.pt"
+DEFAULT_STOCK_FILE       = ROOT_DIR / "Taiwan_Stock_Universe_1000.md"
+DEFAULT_DATA_START_DATE  = "2024-11-01"
+TAIPEI_TZ                = ZoneInfo("Asia/Taipei")
+
+# 台股交易時段定義（台北時間）
+_MARKET_OPEN_HOUR  = 9    # 09:00 開盤
+_MARKET_CLOSE_HOUR = 16   # 16:00 後視為收盤資料已定案
 
 # 虛擬平台交易成本
 COMMISSION_RATE = 0.001425   # 手續費 0.1425%（買賣皆收）
@@ -89,6 +111,115 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 log = logging.getLogger(__name__)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 資料截止日期判斷與自動更新
+# ══════════════════════════════════════════════════════════════════════
+
+def resolve_data_cutoff_date(now: datetime | None = None) -> str:
+    """根據目前台北時間，判斷應使用哪一天的收盤資料作為截止日。
+
+    規則：
+        - 09:00 前（盤前）  → 使用「昨日」（前一個自然日，跳過週末）
+        - 09:00 ~ 16:00     → 使用「昨日」（今日尚在盤中，資料未定案）
+        - 16:00 後（收盤後）→ 使用「今日」
+
+    週末處理：若計算結果落在週六/週日，自動往前退至週五。
+
+    Returns:
+        YYYY-MM-DD 格式的截止日字串。
+    """
+    if now is None:
+        now = datetime.now(TAIPEI_TZ)
+
+    # 決定基準日
+    if now.hour < _MARKET_CLOSE_HOUR:  # 16:00 前，包含盤前與盤中
+        base_date = now.date() - timedelta(days=1)
+    else:  # 16:00 後，今日資料已定案
+        base_date = now.date()
+
+    # 若落在週末，退到週五
+    while base_date.weekday() >= 5:  # 5=Saturday, 6=Sunday
+        base_date -= timedelta(days=1)
+
+    return base_date.isoformat()
+
+
+def refresh_raw_data(
+    raw_dir: Path,
+    stock_file: Path,
+    start_date: str,
+    end_date: str,
+    retries: int = 4,
+) -> None:
+    """更新 raw_yahoo_1000 目錄中的日線 parquet 至指定截止日。
+
+    直接呼叫 yahoo_history_collector 的核心邏輯，不透過 subprocess。
+    """
+    from yahoo_history_collector import fetch_yahoo_daily  # noqa: E402
+    from stock_pool import load_target_stock_pool, DEFAULT_SYMBOL_MAP  # noqa: E402
+    from tqdm import tqdm  # noqa: E402
+
+    log.info("[AutoRefresh] 更新原始日線資料 → %s（截止 %s）", raw_dir, end_date)
+    entries = load_target_stock_pool(stock_file, DEFAULT_SYMBOL_MAP, require_yahoo=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    success, failed = 0, 0
+    pbar = tqdm(entries, desc="AutoRefresh 日線更新", unit="股", ncols=80, dynamic_ncols=True)
+    for entry in pbar:
+        pbar.set_postfix({"代號": entry.code, "成功": success, "失敗": failed})
+        try:
+            df = fetch_yahoo_daily(entry, start_date, end_date, retries)
+            out_path = raw_dir / f"{entry.code}.parquet"
+            df.to_parquet(out_path, index=False, engine="pyarrow")
+            success += 1
+        except Exception as exc:
+            log.warning("[AutoRefresh] %s 下載失敗：%s", entry.code, exc)
+            failed += 1
+    pbar.close()
+
+    log.info("[AutoRefresh] 原始資料更新完成：成功 %d 支 / 失敗 %d 支", success, failed)
+
+
+def refresh_features(
+    raw_dir: Path,
+    processed_dir: Path,
+) -> None:
+    """重新計算 19 特徵並更新 processed_yahoo_v4_1000。
+
+    直接呼叫 feature_engineer_v4 的核心邏輯，不透過 subprocess。
+    """
+    from feature_engineer_v4 import engineer_all  # noqa: E402
+
+    log.info("[AutoRefresh] 重算 19 特徵 raw=%s → processed=%s", raw_dir, processed_dir)
+    engineer_all(raw_dir=raw_dir, processed_dir=processed_dir)
+    log.info("[AutoRefresh] 特徵重算完成")
+
+
+def auto_refresh_data(
+    raw_dir: Path,
+    processed_dir: Path,
+    stock_file: Path,
+    start_date: str,
+    cutoff_date: str | None = None,
+) -> str:
+    """判斷截止日並依序執行 raw 更新 → 特徵重算，回傳實際使用的截止日。"""
+    if cutoff_date is None:
+        cutoff_date = resolve_data_cutoff_date()
+
+    now_str = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+    log.info("[AutoRefresh] 現在時間：%s", now_str)
+    log.info("[AutoRefresh] 資料截止日：%s", cutoff_date)
+
+    refresh_raw_data(
+        raw_dir=raw_dir,
+        stock_file=stock_file,
+        start_date=start_date,
+        end_date=cutoff_date,
+    )
+    refresh_features(raw_dir=raw_dir, processed_dir=processed_dir)
+    return cutoff_date
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -556,6 +687,27 @@ def build_parser() -> argparse.ArgumentParser:
         description="Phase 5 自動交易：rank_latest → 持倉差異 → 風控 → 下單",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    # ── 資料自動更新 ──────────────────────────────────────────────────
+    parser.add_argument(
+        "--auto-refresh", action="store_true",
+        help=(
+            "執行推論前自動更新 raw Yahoo 日線與特徵。"
+            "截止日依台北時間自動判斷：09:00 前或盤中使用昨日收盤，16:00 後使用今日收盤。"
+        ),
+    )
+    parser.add_argument(
+        "--data-start-date", default=DEFAULT_DATA_START_DATE,
+        help="資料收集起始日（--auto-refresh 時使用）",
+    )
+    parser.add_argument(
+        "--data-cutoff-date", default=None,
+        help="強制指定資料截止日 YYYY-MM-DD（預設由時間自動判斷，--auto-refresh 時有效）",
+    )
+    parser.add_argument(
+        "--stock-file", type=Path, default=DEFAULT_STOCK_FILE,
+        help="股票池定義檔（--auto-refresh 時使用）",
+    )
+    # ── 模型與資料路徑 ────────────────────────────────────────────────
     parser.add_argument(
         "--model-path", type=Path,
         default=ROOT_DIR / "models" / "v5_stage1_ranker_1000_current.pt",
@@ -651,6 +803,22 @@ def main() -> None:
     if args.price_model_path:
         log.info("V5 Stage 2 價格模型：%s", args.price_model_path)
     log.info("=" * 60)
+
+    # ── 0. 自動更新資料（若啟用 --auto-refresh）────────────────────────
+    if args.auto_refresh:
+        # 解析 processed_dir：CLI 指定 > checkpoint 預設路徑
+        refresh_processed_dir = args.processed_dir
+        if refresh_processed_dir is None:
+            refresh_processed_dir = ROOT_DIR / "data" / "processed_yahoo_v4_1000"
+        cutoff = auto_refresh_data(
+            raw_dir=args.raw_dir,
+            processed_dir=refresh_processed_dir,
+            stock_file=args.stock_file,
+            start_date=args.data_start_date,
+            cutoff_date=args.data_cutoff_date,
+        )
+        log.info("[AutoRefresh] 資料已更新至截止日 %s，開始推論", cutoff)
+        log.info("=" * 60)
 
     # ── 1. Top-K 推論 ─────────────────────────────────────────────────
     candidates = get_top_k_candidates(

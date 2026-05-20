@@ -1,5 +1,5 @@
 """
-Phase 2 V4：特徵工程（19 個特徵版本）
+Phase 2 V4/V5.4：特徵工程（19 + market-regime 特徵版本）
 ========================================
 在 V2 的 12 個技術指標基礎上，新增 7 個特徵：
   per-stock（單檔時序）：
@@ -9,6 +9,9 @@ Phase 2 V4：特徵工程（19 個特徵版本）
     vol5_change            成交量放量縮量比（vol_ma5 / vol_ma20 - 1）
   cross-sectional（橫截面）：
     rel_ret5               個股 5 日報酬 - 同日股票池均值（標準化後）
+
+V5.4 額外保留 market-regime 特徵欄位，供 `--feature-version v54`
+的 Stage 1 ranker 使用；既有 `FEATURE_COLS` 仍維持 19 欄以相容舊模型。
 
 用法：
     # 產生 V4 processed 資料（不覆蓋舊 V2）
@@ -190,7 +193,7 @@ def add_label(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 特徵欄位清單（V4 = 19 個）
+# 特徵欄位清單（V4 = 19 個；V5.4 = 29 個）
 # ══════════════════════════════════════════════════════════════════════
 
 # V2 原有 12 個
@@ -213,7 +216,25 @@ _V4_NEW_COLS: list[str] = [
     "rel_ret5",      # 橫截面特徵，cross_section_patch 填入
 ]
 
-FEATURE_COLS: list[str] = _V2_FEATURE_COLS + _V4_NEW_COLS  # 19 個
+FEATURE_COLS_V4: list[str] = _V2_FEATURE_COLS + _V4_NEW_COLS  # 19 個
+
+_V54_MARKET_REGIME_COLS: list[str] = [
+    "market_ret5",
+    "market_ret20",
+    "market_vol20",
+    "market_breadth5",
+    "market_breadth20",
+    "rel_ret20",
+    "vol_ratio_pct",
+    "range_pct",
+    "zero_volume_flag",
+    "stale_close_flag",
+]
+
+FEATURE_COLS_V54: list[str] = FEATURE_COLS_V4 + _V54_MARKET_REGIME_COLS
+
+# Backward-compatible default used by existing V4/V5 checkpoints.
+FEATURE_COLS: list[str] = FEATURE_COLS_V4
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -244,8 +265,22 @@ def process_one(raw_path: Path) -> Optional[pd.DataFrame]:
         # 標籤
         df = add_label(df)
 
-        # 橫截面特徵佔位（後續 cross_section_patch 會覆蓋）
+        df["hl_range"] = (df["high"] - df["low"]) / df["close"].replace(0, np.nan)
+        df["zero_volume_flag"] = (df["capacity"].fillna(0) <= 0).astype(float)
+        df["stale_close_flag"] = df["close"].diff().abs().le(1e-12).fillna(False).astype(float)
+        if not df.empty:
+            df.loc[df.index[0], "stale_close_flag"] = 0.0
+
+        # 橫截面/市場特徵佔位（後續 cross_section_patch 會覆蓋）
         df["rel_ret5"] = 0.0
+        df["market_ret5"] = 0.0
+        df["market_ret20"] = 0.0
+        df["market_vol20"] = 0.0
+        df["market_breadth5"] = 0.0
+        df["market_breadth20"] = 0.0
+        df["rel_ret20"] = 0.0
+        df["vol_ratio_pct"] = 0.5
+        df["range_pct"] = 0.5
 
         # 移除 NaN（per-stock 指標暖機期 + 最後 N 筆）
         per_stock_cols = [c for c in FEATURE_COLS if c != "rel_ret5"]
@@ -260,75 +295,128 @@ def process_one(raw_path: Path) -> Optional[pd.DataFrame]:
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 橫截面 Patch：計算 rel_ret5
+# 橫截面 Patch：計算 rel_ret5 + V5.4 market-regime features
 # ══════════════════════════════════════════════════════════════════════
 
 def cross_section_patch(processed_dir: Path) -> None:
-    """計算橫截面相對強弱特徵 rel_ret5，並更新已儲存的 parquet。
+    """計算橫截面與市場狀態特徵，並更新已儲存的 parquet。
 
     邏輯：
-        1. 讀取所有 parquet，合併 date × ret5 欄位
-        2. 對每個 date，計算 ret5 的均值與標準差
-        3. rel_ret5 = (ret5 - date_mean_ret5) / (date_std_ret5 + ε)
-        4. 將計算結果寫回各 parquet
+        1. 讀取所有 parquet，合併 date × market/stock 欄位
+        2. 對每個 date，計算市場平均動能、廣度、波動與橫截面分位
+        3. 將計算結果寫回各 parquet
 
-    注意：若某日只有 1 檔股票（std=0），rel_ret5 = 0.0。
+    注意：若某日只有 1 檔股票（std=0），relative feature = 0.0。
     """
-    log.info("── 橫截面 Patch：計算 rel_ret5 ──")
+    log.info("── 橫截面 Patch：計算 rel_ret5 + V5.4 market-regime features ──")
     parquet_files = sorted(processed_dir.glob("*.parquet"))
     if not parquet_files:
         log.warning("找不到任何 processed parquet，跳過橫截面 patch")
         return
 
-    # Step 1：收集 (stock_code, date, ret5) 對
-    records: list[dict] = []
-    for path in tqdm(parquet_files, desc="讀取 ret5", unit="支", ncols=80):
-        df = pd.read_parquet(path, columns=["date", "ret5"])
-        for _, row in df.iterrows():
-            records.append({
-                "stock_code": path.stem,
-                "date": str(row["date"])[:10],
-                "ret5": float(row["ret5"]),
-            })
+    frames: list[pd.DataFrame] = []
+    base_cols = [
+        "date",
+        "ret5",
+        "ret20",
+        "vol20",
+        "vol_ratio",
+        "hl_range",
+        "zero_volume_flag",
+        "stale_close_flag",
+    ]
+    for path in tqdm(parquet_files, desc="讀取 market-regime 欄位", unit="支", ncols=80):
+        df = pd.read_parquet(path)
+        present = [col for col in base_cols if col in df.columns]
+        part = df[present].copy()
+        for col in base_cols:
+            if col not in part.columns:
+                part[col] = 0.0
+        part["stock_code"] = path.stem
+        part["date"] = part["date"].astype(str).str[:10]
+        frames.append(part)
 
-    all_df = pd.DataFrame(records)
+    all_df = pd.concat(frames, ignore_index=True)
+    numeric_cols = [col for col in base_cols if col != "date"]
+    for col in numeric_cols:
+        all_df[col] = pd.to_numeric(all_df[col], errors="coerce")
 
-    # Step 2：計算每日均值與標準差
+    def _positive_rate(values: pd.Series) -> float:
+        finite = values.dropna()
+        if finite.empty:
+            return 0.0
+        return float((finite > 0).mean())
+
     date_stats = (
-        all_df.groupby("date")["ret5"]
-        .agg(date_mean="mean", date_std="std")
+        all_df.groupby("date")
+        .agg(
+            ret5_mean=("ret5", "mean"),
+            ret5_std=("ret5", "std"),
+            ret20_mean=("ret20", "mean"),
+            ret20_std=("ret20", "std"),
+            market_vol20=("vol20", "mean"),
+            market_breadth5=("ret5", _positive_rate),
+            market_breadth20=("ret20", _positive_rate),
+        )
         .reset_index()
     )
-    date_stats["date_std"] = date_stats["date_std"].fillna(0.0)
+    for col in ("ret5_std", "ret20_std"):
+        date_stats[col] = date_stats[col].fillna(0.0)
 
     all_df = all_df.merge(date_stats, on="date", how="left")
     eps = 1e-8
     all_df["rel_ret5"] = (
-        (all_df["ret5"] - all_df["date_mean"]) /
-        (all_df["date_std"] + eps)
+        (all_df["ret5"] - all_df["ret5_mean"]) /
+        (all_df["ret5_std"] + eps)
     )
-    # clip 防止極端值
+    all_df["rel_ret20"] = (
+        (all_df["ret20"] - all_df["ret20_mean"]) /
+        (all_df["ret20_std"] + eps)
+    )
     all_df["rel_ret5"] = all_df["rel_ret5"].clip(-5.0, 5.0)
+    all_df["rel_ret20"] = all_df["rel_ret20"].clip(-5.0, 5.0)
+    all_df["market_ret5"] = all_df["ret5_mean"]
+    all_df["market_ret20"] = all_df["ret20_mean"]
+    all_df["vol_ratio_pct"] = (
+        all_df.groupby("date")["vol_ratio"].rank(method="average", pct=True).fillna(0.5)
+    )
+    all_df["range_pct"] = (
+        all_df.groupby("date")["hl_range"].rank(method="average", pct=True).fillna(0.5)
+    )
     all_df["date"] = all_df["date"].astype(str)
+    patch_cols = [
+        "rel_ret5",
+        "market_ret5",
+        "market_ret20",
+        "market_vol20",
+        "market_breadth5",
+        "market_breadth20",
+        "rel_ret20",
+        "vol_ratio_pct",
+        "range_pct",
+        "zero_volume_flag",
+        "stale_close_flag",
+    ]
+    for col in patch_cols:
+        all_df[col] = pd.to_numeric(all_df[col], errors="coerce").fillna(0.0)
 
-    # 建立 (code, date) → rel_ret5 的查詢字典
-    lookup: dict[tuple[str, str], float] = {
-        (row["stock_code"], row["date"]): row["rel_ret5"]
-        for _, row in all_df.iterrows()
-    }
+    patch_index = all_df.set_index(["stock_code", "date"])[patch_cols]
 
-    # Step 3：寫回各 parquet
-    for path in tqdm(parquet_files, desc="寫回 rel_ret5", unit="支", ncols=80):
+    for path in tqdm(parquet_files, desc="寫回 market-regime 特徵", unit="支", ncols=80):
         code = path.stem
         df   = pd.read_parquet(path)
         date_strs = df["date"].astype(str).str[:10]
-        df["rel_ret5"] = [
-            lookup.get((code, d), 0.0)
-            for d in date_strs
-        ]
+        keys = pd.MultiIndex.from_arrays(
+            [[code] * len(df), date_strs],
+            names=["stock_code", "date"],
+        )
+        patch_values = patch_index.reindex(keys)
+        for col in patch_cols:
+            default = 0.5 if col in {"vol_ratio_pct", "range_pct"} else 0.0
+            df[col] = patch_values[col].fillna(default).to_numpy(dtype=float)
         df.to_parquet(path, index=False, engine="pyarrow")
 
-    log.info("橫截面 rel_ret5 已更新至所有 parquet")
+    log.info("橫截面與 V5.4 market-regime 特徵已更新至所有 parquet")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -356,10 +444,11 @@ def engineer_all(
         return
 
     log.info("=" * 60)
-    log.info("Phase 2 V4 特徵工程開始（19 個特徵）")
+    log.info("Phase 2 V4/V5.4 特徵工程開始（V4 19 個；V5.4 %d 個）", len(FEATURE_COLS_V54))
     log.info(f"輸入目錄：{raw_dir}")
     log.info(f"輸出目錄：{processed_dir}")
-    log.info(f"特徵數量：{len(FEATURE_COLS)}（含橫截面 rel_ret5）")
+    log.info(f"預設 V4 特徵數量：{len(FEATURE_COLS)}（含橫截面 rel_ret5）")
+    log.info(f"V5.4 market-regime 特徵數量：{len(FEATURE_COLS_V54)}")
     log.info("=" * 60)
 
     global_label_counts: dict[int, int] = {0: 0, 1: 0, 2: 0}
@@ -402,6 +491,9 @@ def engineer_all(
         "sell_threshold": SELL_THRESHOLD,
         "feature_cols":   FEATURE_COLS,
         "n_features":     len(FEATURE_COLS),
+        "feature_cols_v4": FEATURE_COLS_V4,
+        "feature_cols_v54": FEATURE_COLS_V54,
+        "n_features_v54": len(FEATURE_COLS_V54),
     }
     weights_path = processed_dir / "class_weights.json"
     weights_path.write_text(
@@ -412,7 +504,8 @@ def engineer_all(
     # ── 摘要 ──────────────────────────────────────────────────────────
     log.info("=" * 60)
     log.info(f"完成！成功：{success_count} 支｜失敗：{len(failed_list)} 支")
-    log.info(f"特徵欄位（{len(FEATURE_COLS)} 個）：{FEATURE_COLS}")
+    log.info(f"V4 特徵欄位（{len(FEATURE_COLS)} 個）：{FEATURE_COLS}")
+    log.info(f"V5.4 特徵欄位（{len(FEATURE_COLS_V54)} 個）：{FEATURE_COLS_V54}")
     log.info("標籤分佈：")
     total_labels = sum(global_label_counts.values())
     for label in [0, 1, 2]:
@@ -430,19 +523,20 @@ def engineer_all(
 # 驗證模式
 # ══════════════════════════════════════════════════════════════════════
 
-def verify_all(processed_dir: Path = PROCESSED_DIR) -> None:
+def verify_all(processed_dir: Path = PROCESSED_DIR, feature_version: str = "v4") -> None:
     """讀取已處理的 Parquet，顯示特徵統計與標籤分佈。"""
     processed_files = sorted(processed_dir.glob("*.parquet"))
     if not processed_files:
         log.warning(f"找不到任何已處理 Parquet（{processed_dir}）")
         return
+    feature_cols = FEATURE_COLS_V54 if feature_version == "v54" else FEATURE_COLS
 
     rows = []
     for path in processed_files:
         try:
             df = pd.read_parquet(path)
             label_counts = df["label"].value_counts().to_dict()
-            present_cols = [c for c in FEATURE_COLS if c in df.columns]
+            present_cols = [c for c in feature_cols if c in df.columns]
             rows.append({
                 "code":   path.stem,
                 "total":  len(df),
@@ -459,8 +553,8 @@ def verify_all(processed_dir: Path = PROCESSED_DIR) -> None:
         summary = pd.DataFrame(rows).set_index("code")
         print("\n" + summary.to_string())
         total_samples = summary["total"].sum()
-        print(f"\n共 {len(rows)} 支，{total_samples} 筆，{len(FEATURE_COLS)} 個特徵")
-        print(f"\n特徵列表：{FEATURE_COLS}")
+        print(f"\n共 {len(rows)} 支，{total_samples} 筆，{len(feature_cols)} 個特徵")
+        print(f"\n特徵列表：{feature_cols}")
 
     weights_path = processed_dir / "class_weights.json"
     if weights_path.exists():
@@ -470,8 +564,9 @@ def verify_all(processed_dir: Path = PROCESSED_DIR) -> None:
             name = LABEL_MAP[int(k)]
             cnt  = weights["label_counts"][k]
             print(f"  {name:4s}({k})：weight = {w:.4f}  count = {cnt}")
-        if "n_features" in weights:
-            print(f"\n特徵數：{weights['n_features']}")
+        n_features_key = "n_features_v54" if feature_version == "v54" else "n_features"
+        if n_features_key in weights:
+            print(f"\n特徵數：{weights[n_features_key]}")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -479,13 +574,19 @@ def verify_all(processed_dir: Path = PROCESSED_DIR) -> None:
 # ══════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Phase 2 V4 特徵工程（19 個特徵）")
+    parser = argparse.ArgumentParser(description="Phase 2 V4/V5.4 特徵工程")
     parser.add_argument("--verify", action="store_true", help="只顯示統計，不重新計算")
     parser.add_argument("--raw-dir",       type=Path, default=RAW_DIR)
     parser.add_argument("--processed-dir", type=Path, default=PROCESSED_DIR)
+    parser.add_argument(
+        "--feature-version",
+        choices=["v4", "v54"],
+        default="v4",
+        help="verify 模式使用的特徵欄位清單；產生資料時會同時寫入 V4 與 V5.4 欄位",
+    )
     args = parser.parse_args()
 
     if args.verify:
-        verify_all(args.processed_dir)
+        verify_all(args.processed_dir, args.feature_version)
     else:
         engineer_all(args.raw_dir, args.processed_dir)

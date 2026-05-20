@@ -125,9 +125,19 @@ def build_ranker_prediction_frame(
     target_mode = str(checkpoint.get("target_mode", checkpoint.get("target", "future_return")))
     window_mode = str(checkpoint.get("window_mode", "previous_day"))
     sample_filters = checkpoint.get("sample_filters", {})
+    target_config = checkpoint.get("target_config", {})
     hyper = checkpoint.get("hyperparameters", {})
     min_capacity = float(sample_filters.get("min_capacity", hyper.get("min_capacity", 0.0)))
     min_vol_ma20 = float(sample_filters.get("min_vol_ma20", hyper.get("min_vol_ma20", 0.0)))
+    target_cost_rate = float(
+        target_config.get("target_cost_rate", hyper.get("target_cost_rate", 0.00585))
+    )
+    downside_penalty = float(
+        target_config.get("downside_penalty", hyper.get("downside_penalty", 0.5))
+    )
+    volatility_penalty = float(
+        target_config.get("volatility_penalty", hyper.get("volatility_penalty", 0.0))
+    )
     feature_cols: list[str] = list(checkpoint.get("feature_cols", []))
     groups = load_grouped_data(
         processed_dir,
@@ -137,6 +147,9 @@ def build_ranker_prediction_frame(
         window_mode=window_mode,
         min_capacity=min_capacity,
         min_vol_ma20=min_vol_ma20,
+        target_cost_rate=target_cost_rate,
+        downside_penalty=downside_penalty,
+        volatility_penalty=volatility_penalty,
     )
     split_groups = groups.get(split, [])
     if not split_groups:
@@ -185,11 +198,21 @@ def topk_signal_summary(pred_df: pd.DataFrame, top_k: int) -> dict[str, float]:
 
     daily_top_returns: list[float] = []
     daily_universe_returns: list[float] = []
+    daily_excess_returns: list[float] = []
+    daily_bottom_returns: list[float] = []
+    daily_long_short_spreads: list[float] = []
     hit_rates: list[float] = []
     for _, day_df in pred_df.groupby("date", sort=True):
         top_df = day_df.nsmallest(top_k, "rank")
-        daily_top_returns.append(float(top_df["future_return"].mean()))
-        daily_universe_returns.append(float(day_df["future_return"].mean()))
+        bottom_df = day_df.nlargest(top_k, "rank")
+        top_return = float(top_df["future_return"].mean())
+        bottom_return = float(bottom_df["future_return"].mean())
+        universe_return = float(day_df["future_return"].mean())
+        daily_top_returns.append(top_return)
+        daily_bottom_returns.append(bottom_return)
+        daily_universe_returns.append(universe_return)
+        daily_excess_returns.append(top_return - universe_return)
+        daily_long_short_spreads.append(top_return - bottom_return)
         hit_rates.append(float((top_df["future_return"] > 0).mean()))
 
     top_return = float(np.mean(daily_top_returns)) if daily_top_returns else 0.0
@@ -197,7 +220,30 @@ def topk_signal_summary(pred_df: pd.DataFrame, top_k: int) -> dict[str, float]:
     return {
         "daily_topk_future_return": round(top_return, 6),
         "daily_universe_future_return": round(universe_return, 6),
-        "daily_topk_excess_future_return": round(top_return - universe_return, 6),
+        "daily_topk_excess_future_return": round(
+            float(np.mean(daily_excess_returns)) if daily_excess_returns else 0.0,
+            6,
+        ),
+        "daily_topk_excess_median": round(
+            float(np.median(daily_excess_returns)) if daily_excess_returns else 0.0,
+            6,
+        ),
+        "daily_topk_excess_win_rate": round(
+            float((np.array(daily_excess_returns) > 0).mean())
+            if daily_excess_returns
+            else 0.0,
+            6,
+        ),
+        "daily_bottomk_future_return": round(
+            float(np.mean(daily_bottom_returns)) if daily_bottom_returns else 0.0,
+            6,
+        ),
+        "daily_long_short_spread": round(
+            float(np.mean(daily_long_short_spreads))
+            if daily_long_short_spreads
+            else 0.0,
+            6,
+        ),
         "topk_hit_rate": round(float(np.mean(hit_rates)), 6) if hit_rates else 0.0,
     }
 
@@ -501,6 +547,7 @@ def main() -> None:
         "target_mode": checkpoint.get("target_mode"),
         "window_mode": checkpoint.get("window_mode"),
         "sample_filters": checkpoint.get("sample_filters"),
+        "target_config": checkpoint.get("target_config"),
         "evaluation_return": checkpoint.get("evaluation_return"),
         "train_splits": checkpoint.get("train_splits"),
     }

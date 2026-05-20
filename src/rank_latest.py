@@ -35,6 +35,18 @@ DEFAULT_MODEL_PATH = ROOT_DIR / "models" / "v5_stage1_ranker_1000_current.pt"
 DEFAULT_OUTPUT = ROOT_DIR / "reports" / "v5_stage1_latest_topk.csv"
 DEFAULT_SUMMARY = ROOT_DIR / "reports" / "v5_stage1_latest_topk_summary.json"
 
+LIVE_CROSS_SECTION_DEFAULTS: dict[str, float] = {
+    "rel_ret5": 0.0,
+    "market_ret5": 0.0,
+    "market_ret20": 0.0,
+    "market_vol20": 0.0,
+    "market_breadth5": 0.0,
+    "market_breadth20": 0.0,
+    "rel_ret20": 0.0,
+    "vol_ratio_pct": 0.5,
+    "range_pct": 0.5,
+}
+
 
 @dataclass
 class PreparedStock:
@@ -100,9 +112,17 @@ def _get_feature_pipeline(feature_cols: list[str]):
             df = add_bollinger_bands(df)
             df = add_kd(df)
             df = add_momentum_volatility(df)
-            # rel_ret5 is cross-sectional and will be patched before scoring.
-            df["rel_ret5"] = 0.0
-            per_stock_cols = [c for c in feature_cols if c != "rel_ret5"]
+            df["hl_range"] = (df["high"] - df["low"]) / df["close"].replace(0, pd.NA)
+            df["zero_volume_flag"] = (df["capacity"].fillna(0) <= 0).astype(float)
+            df["stale_close_flag"] = df["close"].diff().abs().le(1e-12).fillna(False).astype(float)
+            if not df.empty:
+                df.loc[df.index[0], "stale_close_flag"] = 0.0
+            for col, default in LIVE_CROSS_SECTION_DEFAULTS.items():
+                if col in feature_cols:
+                    df[col] = default
+            per_stock_cols = [
+                c for c in feature_cols if c not in LIVE_CROSS_SECTION_DEFAULTS
+            ]
             return df.dropna(subset=per_stock_cols).reset_index(drop=True)
 
         return add_features_v4
@@ -124,50 +144,105 @@ def fit_scaler(
     return scaler
 
 
-def _patch_cross_section_rel_ret5(prepared_stocks: list[PreparedStock]) -> None:
-    """Patch rel_ret5 in-memory using the current raw universe by date."""
+def _patch_live_cross_section_features(prepared_stocks: list[PreparedStock]) -> None:
+    """Patch V4/V5.4 cross-sectional features using the current raw universe."""
 
     records: list[pd.DataFrame] = []
     for stock in prepared_stocks:
-        if "ret5" not in stock.df.columns or "date" not in stock.df.columns:
+        if "date" not in stock.df.columns:
             continue
-        df = stock.df[["date", "ret5"]].copy()
+        cols = [
+            "date",
+            "ret5",
+            "ret20",
+            "vol20",
+            "vol_ratio",
+            "hl_range",
+            "zero_volume_flag",
+            "stale_close_flag",
+        ]
+        df = stock.df[[col for col in cols if col in stock.df.columns]].copy()
+        for col in cols:
+            if col not in df.columns:
+                df[col] = 0.0
         df["stock_code"] = stock.code
         df["date_key"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        records.append(df[["stock_code", "date_key", "ret5"]])
+        records.append(df[["stock_code", "date_key", *cols[1:]]])
 
     if not records:
         return
 
-    all_df = pd.concat(records, ignore_index=True).dropna(subset=["ret5"])
+    all_df = pd.concat(records, ignore_index=True)
     if all_df.empty:
         return
+    for col in [
+        "ret5",
+        "ret20",
+        "vol20",
+        "vol_ratio",
+        "hl_range",
+        "zero_volume_flag",
+        "stale_close_flag",
+    ]:
+        all_df[col] = pd.to_numeric(all_df[col], errors="coerce")
 
     date_stats = (
-        all_df.groupby("date_key")["ret5"]
-        .agg(date_mean="mean", date_std="std")
+        all_df.groupby("date_key")
+        .agg(
+            ret5_mean=("ret5", "mean"),
+            ret5_std=("ret5", "std"),
+            ret20_mean=("ret20", "mean"),
+            ret20_std=("ret20", "std"),
+            market_vol20=("vol20", "mean"),
+            market_breadth5=("ret5", lambda values: float((values.dropna() > 0).mean()) if not values.dropna().empty else 0.0),
+            market_breadth20=("ret20", lambda values: float((values.dropna() > 0).mean()) if not values.dropna().empty else 0.0),
+        )
         .reset_index()
     )
-    date_stats["date_std"] = date_stats["date_std"].fillna(0.0)
+    date_stats["ret5_std"] = date_stats["ret5_std"].fillna(0.0)
+    date_stats["ret20_std"] = date_stats["ret20_std"].fillna(0.0)
 
     all_df = all_df.merge(date_stats, on="date_key", how="left")
     eps = 1e-8
     all_df["rel_ret5"] = (
-        (all_df["ret5"] - all_df["date_mean"]) /
-        (all_df["date_std"] + eps)
+        (all_df["ret5"] - all_df["ret5_mean"]) /
+        (all_df["ret5_std"] + eps)
     ).clip(-5.0, 5.0)
+    all_df["rel_ret20"] = (
+        (all_df["ret20"] - all_df["ret20_mean"]) /
+        (all_df["ret20_std"] + eps)
+    ).clip(-5.0, 5.0)
+    all_df["market_ret5"] = all_df["ret5_mean"]
+    all_df["market_ret20"] = all_df["ret20_mean"]
+    all_df["vol_ratio_pct"] = all_df.groupby("date_key")["vol_ratio"].rank(
+        method="average",
+        pct=True,
+    ).fillna(0.5)
+    all_df["range_pct"] = all_df.groupby("date_key")["hl_range"].rank(
+        method="average",
+        pct=True,
+    ).fillna(0.5)
+    for col, default in LIVE_CROSS_SECTION_DEFAULTS.items():
+        all_df[col] = pd.to_numeric(all_df[col], errors="coerce").fillna(default)
 
-    lookup: dict[tuple[str, str], float] = {
-        (str(row["stock_code"]), str(row["date_key"])): float(row["rel_ret5"])
-        for _, row in all_df.iterrows()
-    }
+    lookup = all_df.set_index(["stock_code", "date_key"])
 
     for stock in prepared_stocks:
         date_keys = pd.to_datetime(stock.df["date"]).dt.strftime("%Y-%m-%d")
-        stock.df["rel_ret5"] = [
-            lookup.get((stock.code, date_key), 0.0)
-            for date_key in date_keys
-        ]
+        keys = pd.MultiIndex.from_arrays(
+            [[stock.code] * len(stock.df), date_keys],
+            names=["stock_code", "date_key"],
+        )
+        patch_values = lookup.reindex(keys)
+        for col, default in LIVE_CROSS_SECTION_DEFAULTS.items():
+            if col in stock.df.columns:
+                stock.df[col] = patch_values[col].fillna(default).to_numpy(dtype=float)
+
+
+def _patch_cross_section_rel_ret5(prepared_stocks: list[PreparedStock]) -> None:
+    """Backward-compatible alias for older Stage 2 imports."""
+
+    _patch_live_cross_section_features(prepared_stocks)
 
 
 def latest_rank_rows(
@@ -215,8 +290,8 @@ def latest_rank_rows(
                 }
             )
 
-    if is_v4 and "rel_ret5" in feature_cols:
-        _patch_cross_section_rel_ret5(prepared_stocks)
+    if is_v4 and any(col in feature_cols for col in LIVE_CROSS_SECTION_DEFAULTS):
+        _patch_live_cross_section_features(prepared_stocks)
 
     for stock in prepared_stocks:
         try:

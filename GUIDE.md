@@ -54,6 +54,15 @@ python src/feature_engineer_v4.py ^
 
 `feature_engineer_v4.py` 是目前 19-feature schema 的相容檔名，V5 仍使用這個 feature schema。
 
+V5.4 market-regime feature dataset:
+
+```powershell
+python src/feature_engineer_v4.py ^
+  --raw-dir data/raw_yahoo_1000 ^
+  --processed-dir data/processed_yahoo_v54_1000 ^
+  --feature-version v54
+```
+
 ## Train
 
 Stage 1 ranker:
@@ -68,6 +77,38 @@ python src/train_ranker.py ^
   --history-path models/v5_stage1_ranker_1000_current_history.json ^
   --summary-output reports/v5_stage1_ranker_1000_current_summary.json ^
   --predictions-output reports/v5_stage1_ranker_1000_current_test_predictions.csv
+```
+
+V5.2 risk-adjusted Stage 1 experiment:
+
+```powershell
+python src/train_ranker.py ^
+  --processed-dir data/processed_yahoo_v4_1000 ^
+  --feature-version v4 ^
+  --target-mode relative_risk_adjusted ^
+  --target-cost-rate 0.00585 ^
+  --downside-penalty 0.5 ^
+  --window-mode current_day ^
+  --model-path models/v5_stage1_ranker_1000_risk_current.pt ^
+  --history-path models/v5_stage1_ranker_1000_risk_current_history.json ^
+  --summary-output reports/v5_stage1_ranker_1000_risk_current_summary.json ^
+  --predictions-output reports/v5_stage1_ranker_1000_risk_current_test_predictions.csv
+```
+
+V5.4 market-regime Stage 1 experiment:
+
+```powershell
+python src/train_ranker.py ^
+  --processed-dir data/processed_yahoo_v54_1000 ^
+  --feature-version v54 ^
+  --target-mode relative_risk_adjusted ^
+  --target-cost-rate 0.00585 ^
+  --downside-penalty 0.5 ^
+  --window-mode current_day ^
+  --model-path models/v5_stage1_ranker_1000_v54_risk_current.pt ^
+  --history-path models/v5_stage1_ranker_1000_v54_risk_current_history.json ^
+  --summary-output reports/v5_stage1_ranker_1000_v54_risk_current_summary.json ^
+  --predictions-output reports/v5_stage1_ranker_1000_v54_risk_current_test_predictions.csv
 ```
 
 Stage 2 next-day high/low:
@@ -88,6 +129,60 @@ python src/train_price_range.py ^
 python src/backtest_v5_two_stage.py
 ```
 
+Walk-forward window validation:
+
+```powershell
+python src/walk_forward_v5.py
+```
+
+V5 score threshold sweep:
+
+```powershell
+python src/sweep_v5_thresholds.py ^
+  --signals-csv reports/backtest_v5_two_stage_test_v52_risk_nothreshold_signals.csv ^
+  --thresholds=-999,1.2,1.4,1.6,1.8,2.0,2.2,2.4,2.6,2.8,3.0 ^
+  --min-trades-for-best 10 ^
+  --output-prefix v5_v52_risk_min_score_sweep_clean
+```
+
+V5.3 Stage 2 calibrated research candidate:
+
+```powershell
+python src/backtest_v5_two_stage.py ^
+  --ranker-model-path models\v5_stage1_ranker_1000_risk_current.pt ^
+  --price-model-path models\v5_price_range.pt ^
+  --processed-dir data\processed_yahoo_v4_1000 ^
+  --price-processed-dir data\processed_yahoo_v4_1000 ^
+  --split test ^
+  --top-k 5 ^
+  --max-positions 5 ^
+  --rebalance-every 5 ^
+  --min-score 2.4 ^
+  --stage2-calibration-split val ^
+  --stage2-calibration-strength 1.5 ^
+  --output-prefix backtest_v5_two_stage_test_v53_risk_min24_calibrated_s15
+```
+
+V5.5 gated research candidate:
+
+```powershell
+python src/backtest_v5_two_stage.py ^
+  --ranker-model-path models\v5_stage1_ranker_1000_v54_risk_current.pt ^
+  --price-model-path models\v5_price_range.pt ^
+  --processed-dir data\processed_yahoo_v54_1000 ^
+  --price-processed-dir data\processed_yahoo_v54_1000 ^
+  --split test ^
+  --top-k 5 ^
+  --max-positions 5 ^
+  --rebalance-every 5 ^
+  --min-score 3.2 ^
+  --stage2-calibration-split val ^
+  --stage2-calibration-strength 1.5 ^
+  --min-volume-percentile 0.3 ^
+  --max-entry-vol20 0.04 ^
+  --output-prefix backtest_v5_two_stage_test_v55_v54_min32_volpct03_maxvol004
+```
+
 Default validation settings:
 
 - ranker：`models/v5_stage1_ranker_1000_current.pt`
@@ -95,6 +190,10 @@ Default validation settings:
 - split：`test`
 - `top_k=5`
 - `min_score=1.8`
+
+V5.3 目前較佳的 research candidate 是 `models/v5_stage1_ranker_1000_risk_current.pt`、`min_score=2.4`、`--stage2-calibration-split val`、`--stage2-calibration-strength 1.5`。它改善虧損與回撤，但 positive walk-forward windows 仍為 `1 / 3`，因此仍未達正式送單門檻。
+
+V5.5 目前最佳 research candidate 是 `models/v5_stage1_ranker_1000_v54_risk_current.pt`、`min_score=3.2`、`--stage2-calibration-strength 1.5`、`--min-volume-percentile 0.3`、`--max-entry-vol20 0.04`。它讓 test / walk-forward PnL 轉正，但 Stage 1 Top-K excess 仍為負，因此仍未達正式送單門檻。
 
 ## Inference
 

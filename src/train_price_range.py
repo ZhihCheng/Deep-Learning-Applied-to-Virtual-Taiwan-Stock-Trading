@@ -56,6 +56,25 @@ DEFAULT_BATCH_SIZE = 1024
 DEFAULT_LR = 1e-3
 DEFAULT_TARGET_CLIP = 0.35
 TARGET_COLUMNS = ["next_low_return", "next_high_return"]
+EXTRA_META_COLUMNS = [
+    "capacity",
+    "vol_ma20",
+    "vol_ratio",
+    "ret5",
+    "ret20",
+    "vol20",
+    "max_dd20",
+    "market_ret5",
+    "market_ret20",
+    "market_vol20",
+    "market_breadth5",
+    "market_breadth20",
+    "rel_ret20",
+    "vol_ratio_pct",
+    "range_pct",
+    "zero_volume_flag",
+    "stale_close_flag",
+]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -119,6 +138,20 @@ def build_price_model(feature_cols: list[str]) -> torch.nn.Module:
     )
 
 
+def _meta_float(value: Any) -> float:
+    """Convert optional metadata values to a finite float."""
+
+    if isinstance(value, pd.Series):
+        value = value.iloc[0] if not value.empty else np.nan
+    try:
+        value_float = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not np.isfinite(value_float):
+        return 0.0
+    return value_float
+
+
 def _empty_split() -> PriceRangeData:
     """Create an empty split with the expected structure."""
 
@@ -131,6 +164,7 @@ def _empty_split() -> PriceRangeData:
         "true_next_high",
         "true_next_close",
         *TARGET_COLUMNS,
+        *EXTRA_META_COLUMNS,
     ]
     return PriceRangeData(
         X=np.empty((0, WINDOW_SIZE, 0), dtype=np.float32),
@@ -204,24 +238,27 @@ def load_price_range_data(
                 high_ret = float(np.clip(high_ret, -target_clip, target_clip))
                 low_ret, high_ret = sorted((low_ret, high_ret))
 
+                meta_row: dict[str, Any] = {
+                    "date": pd.Timestamp(df.loc[idx, "date"]).date().isoformat(),
+                    "next_date": pd.Timestamp(df.loc[idx + 1, "date"]).date().isoformat(),
+                    "stock_code": str(df.loc[idx, "stock_code_id"]),
+                    "close": close,
+                    "true_next_low": next_low,
+                    "true_next_high": next_high,
+                    "true_next_close": next_close,
+                    "next_low_return": low_ret,
+                    "next_high_return": high_ret,
+                }
+                for col in EXTRA_META_COLUMNS:
+                    if col in df.columns:
+                        meta_row[col] = _meta_float(df.loc[idx, col])
+
                 window = features_scaled[idx - WINDOW_SIZE + 1 : idx + 1]
                 split_rows[split].append(window)
                 split_targets[split].append(
                     np.array([low_ret, high_ret], dtype=np.float32)
                 )
-                split_meta[split].append(
-                    {
-                        "date": pd.Timestamp(df.loc[idx, "date"]).date().isoformat(),
-                        "next_date": pd.Timestamp(df.loc[idx + 1, "date"]).date().isoformat(),
-                        "stock_code": str(df.loc[idx, "stock_code_id"]),
-                        "close": close,
-                        "true_next_low": next_low,
-                        "true_next_high": next_high,
-                        "true_next_close": next_close,
-                        "next_low_return": low_ret,
-                        "next_high_return": high_ret,
-                    }
-                )
+                split_meta[split].append(meta_row)
         except Exception as exc:
             skipped.append({"stock_code": path.stem, "reason": f"{type(exc).__name__}: {exc}"})
 

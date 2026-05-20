@@ -2,9 +2,10 @@
 Train a future-return ranker for top-k stock selection.
 
 The classification baseline predicts Sell/Hold/Buy for each stock in isolation.
-This script instead predicts future_return directly and trains with a daily
-cross-sectional ranking objective, which better matches the trading task:
-"pick the best K stocks from the target universe each day".
+This script trains a daily cross-sectional ranking objective, which better
+matches the trading task: "pick the best K stocks from the target universe
+each day". V5.2 adds target modes that can align Stage 1 with trading costs
+and downside risk instead of ranking only by raw future_return.
 
 Usage:
     python src/train_ranker.py
@@ -41,8 +42,11 @@ from train import (  # noqa: E402
 # V4 feature support: import lazily to avoid hard dependency
 def _load_feature_cols(feature_version: str) -> list[str]:
     """Return feature column list for the requested feature version."""
-    if feature_version == "v4":
+    if feature_version in {"v4", "v54"}:
         try:
+            if feature_version == "v54":
+                from feature_engineer_v4 import FEATURE_COLS_V54 as _V54_COLS  # noqa: E402
+                return list(_V54_COLS)
             from feature_engineer_v4 import FEATURE_COLS as _V4_COLS  # noqa: E402
             return list(_V4_COLS)
         except ImportError as exc:
@@ -73,11 +77,31 @@ DEFAULT_PAIRWISE_WEIGHT = 0.2
 DEFAULT_PAIRWISE_GAP = 0.005
 DEFAULT_TOP_K = 5
 DEFAULT_TARGET_MODE = "future_return"
-TARGET_MODES = ("future_return", "relative_return")
+TARGET_MODES = (
+    "future_return",
+    "relative_return",
+    "after_cost",
+    "relative_after_cost",
+    "risk_adjusted_return",
+    "relative_risk_adjusted",
+    "rank_future_return",
+    "rank_after_cost",
+    "rank_risk_adjusted",
+)
 DEFAULT_WINDOW_MODE = "current_day"
 WINDOW_MODES = ("previous_day", "current_day")
 DEFAULT_MIN_CAPACITY = 0.0
 DEFAULT_MIN_VOL_MA20 = 0.0
+DEFAULT_TARGET_COST_RATE = 0.001425 + 0.001425 + 0.003
+DEFAULT_DOWNSIDE_PENALTY = 0.5
+DEFAULT_VOLATILITY_PENALTY = 0.0
+EARLY_STOP_METRICS = (
+    "topk_excess_return",
+    "topk_excess_win_rate",
+    "long_short_spread",
+    "spearman_ic",
+    "precision_at_k",
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -134,6 +158,75 @@ def parse_splits(values: list[str]) -> tuple[str, ...]:
     return splits
 
 
+def _finite_or_zero(value: Any) -> float:
+    """Return a finite float or 0.0 for missing optional target inputs."""
+
+    try:
+        value_float = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not np.isfinite(value_float):
+        return 0.0
+    return value_float
+
+
+def _centered_percentile_rank(values: np.ndarray) -> np.ndarray:
+    """Convert one daily cross-section to centered percentile ranks."""
+
+    if values.size <= 1:
+        return np.zeros_like(values, dtype=np.float32)
+    ranks = pd.Series(values).rank(method="average", pct=True).to_numpy(dtype=np.float32)
+    return (ranks - 0.5).astype(np.float32)
+
+
+def _build_group_targets(
+    rows: list[dict[str, Any]],
+    target_mode: str,
+    target_cost_rate: float,
+    downside_penalty: float,
+    volatility_penalty: float,
+) -> np.ndarray:
+    """Build the Stage 1 training target for one signal-date cross-section."""
+
+    future_returns = np.array(
+        [row["future_return"] for row in rows],
+        dtype=np.float32,
+    )
+    rank_mode = target_mode.startswith("rank_")
+
+    if target_mode in {"future_return", "relative_return", "rank_future_return"}:
+        targets = future_returns.copy()
+    elif target_mode in {"after_cost", "relative_after_cost", "rank_after_cost"}:
+        targets = future_returns - float(target_cost_rate)
+    elif target_mode in {
+        "risk_adjusted_return",
+        "relative_risk_adjusted",
+        "rank_risk_adjusted",
+    }:
+        max_dd20 = np.array(
+            [max(0.0, -_finite_or_zero(row.get("max_dd20"))) for row in rows],
+            dtype=np.float32,
+        )
+        vol20 = np.array(
+            [max(0.0, _finite_or_zero(row.get("vol20"))) for row in rows],
+            dtype=np.float32,
+        )
+        targets = (
+            future_returns
+            - float(target_cost_rate)
+            - float(downside_penalty) * max_dd20
+            - float(volatility_penalty) * vol20
+        )
+    else:
+        raise ValueError(f"--target-mode 必須是 {', '.join(TARGET_MODES)}")
+
+    if rank_mode:
+        targets = _centered_percentile_rank(targets)
+    elif target_mode.startswith("relative_"):
+        targets = targets - float(targets.mean())
+    return targets.astype(np.float32)
+
+
 def load_grouped_data(
     processed_dir: Path,
     scaler_fit_splits: tuple[str, ...],
@@ -142,19 +235,25 @@ def load_grouped_data(
     window_mode: str = DEFAULT_WINDOW_MODE,
     min_capacity: float = DEFAULT_MIN_CAPACITY,
     min_vol_ma20: float = DEFAULT_MIN_VOL_MA20,
+    target_cost_rate: float = DEFAULT_TARGET_COST_RATE,
+    downside_penalty: float = DEFAULT_DOWNSIDE_PENALTY,
+    volatility_penalty: float = DEFAULT_VOLATILITY_PENALTY,
 ) -> dict[str, list[DailyGroup]]:
     """Load processed parquet files into date-grouped ranking samples.
 
     Args:
         processed_dir: directory with processed parquet files.
         scaler_fit_splits: splits used to fit the StandardScaler.
-        target_mode: 'future_return' or 'relative_return'.
+        target_mode: Stage 1 label construction mode.
         feature_cols: feature column list (V2=12 cols, V4=19 cols).
                       If None, falls back to module-level FEATURE_COLS.
         window_mode: 'previous_day' preserves the original loader behavior;
                      'current_day' aligns training with latest inference.
         min_capacity: skip samples whose current capacity is below this value.
         min_vol_ma20: skip samples whose current 20-day average capacity is below this value.
+        target_cost_rate: round-trip cost subtracted by cost-aware targets.
+        downside_penalty: multiplier for 20-day max drawdown in risk-adjusted targets.
+        volatility_penalty: multiplier for 20-day volatility in risk-adjusted targets.
     """
     local_cols = feature_cols if feature_cols is not None else list(FEATURE_COLS)
 
@@ -162,8 +261,14 @@ def load_grouped_data(
         raise ValueError(f"--target-mode 必須是 {', '.join(TARGET_MODES)}")
     if window_mode not in WINDOW_MODES:
         raise ValueError(f"--window-mode must be one of: {', '.join(WINDOW_MODES)}")
-    if min_capacity < 0 or min_vol_ma20 < 0:
-        raise ValueError("liquidity filters must be non-negative")
+    if (
+        min_capacity < 0
+        or min_vol_ma20 < 0
+        or target_cost_rate < 0
+        or downside_penalty < 0
+        or volatility_penalty < 0
+    ):
+        raise ValueError("filters, costs, and penalties must be non-negative")
 
     parquet_files = sorted(processed_dir.glob("*.parquet"))
     if not parquet_files:
@@ -183,32 +288,63 @@ def load_grouped_data(
         scaler.fit(features[fit_mask])
         features_scaled = scaler.transform(features)
 
+        future_return_arr = pd.to_numeric(
+            df["future_return"],
+            errors="coerce",
+        ).to_numpy(dtype=float)
+        close_arr = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+        split_arr = df["split"].astype(str).to_numpy()
+        date_arr = pd.to_datetime(df["date"]).dt.date.astype(str).to_numpy()
+        code_arr = df["stock_code_id"].astype(str).to_numpy()
+        capacity_arr = (
+            pd.to_numeric(df["capacity"], errors="coerce").to_numpy(dtype=float)
+            if "capacity" in df.columns
+            else None
+        )
+        vol_ma20_arr = (
+            pd.to_numeric(df["vol_ma20"], errors="coerce").to_numpy(dtype=float)
+            if "vol_ma20" in df.columns
+            else None
+        )
+        max_dd20_arr = (
+            pd.to_numeric(df["max_dd20"], errors="coerce").to_numpy(dtype=float)
+            if "max_dd20" in df.columns
+            else np.zeros(len(df), dtype=float)
+        )
+        vol20_arr = (
+            pd.to_numeric(df["vol20"], errors="coerce").to_numpy(dtype=float)
+            if "vol20" in df.columns
+            else np.zeros(len(df), dtype=float)
+        )
+
         start_idx = WINDOW_SIZE if window_mode == "previous_day" else WINDOW_SIZE - 1
         for idx in range(start_idx, len(df)):
-            future_return = float(df.loc[idx, "future_return"])
+            future_return = float(future_return_arr[idx])
             if not np.isfinite(future_return):
                 continue
-            if min_capacity > 0 and "capacity" in df.columns:
-                capacity = float(df.loc[idx, "capacity"])
+            if min_capacity > 0 and capacity_arr is not None:
+                capacity = float(capacity_arr[idx])
                 if not np.isfinite(capacity) or capacity < min_capacity:
                     continue
-            if min_vol_ma20 > 0 and "vol_ma20" in df.columns:
-                vol_ma20 = float(df.loc[idx, "vol_ma20"])
+            if min_vol_ma20 > 0 and vol_ma20_arr is not None:
+                vol_ma20 = float(vol_ma20_arr[idx])
                 if not np.isfinite(vol_ma20) or vol_ma20 < min_vol_ma20:
                     continue
             if window_mode == "previous_day":
                 window = features_scaled[idx - WINDOW_SIZE: idx]
             else:
                 window = features_scaled[idx - WINDOW_SIZE + 1: idx + 1]
-            split = str(df.loc[idx, "split"])
-            date = pd.Timestamp(df.loc[idx, "date"]).date().isoformat()
+            split = str(split_arr[idx])
+            date = str(date_arr[idx])
             key = (split, date)
             buckets.setdefault(key, []).append(
                 {
-                    "code": str(df.loc[idx, "stock_code_id"]),
-                    "close": float(df.loc[idx, "close"]),
+                    "code": str(code_arr[idx]),
+                    "close": float(close_arr[idx]),
                     "X": window.astype(np.float32),
                     "future_return": future_return,
+                    "max_dd20": _finite_or_zero(max_dd20_arr[idx]),
+                    "vol20": _finite_or_zero(vol20_arr[idx]),
                 }
             )
 
@@ -220,10 +356,13 @@ def load_grouped_data(
             [row["future_return"] for row in rows],
             dtype=np.float32,
         )
-        if target_mode == "relative_return":
-            targets = future_returns - float(future_returns.mean())
-        else:
-            targets = future_returns
+        targets = _build_group_targets(
+            rows,
+            target_mode=target_mode,
+            target_cost_rate=target_cost_rate,
+            downside_penalty=downside_penalty,
+            volatility_penalty=volatility_penalty,
+        )
         grouped[split].append(
             DailyGroup(
                 date=date,
@@ -341,6 +480,9 @@ def evaluate_groups(
     spearmans: list[float] = []
     top_returns: list[float] = []
     universe_returns: list[float] = []
+    top_excess_returns: list[float] = []
+    bottom_returns: list[float] = []
+    long_short_spreads: list[float] = []
     oracle_returns: list[float] = []
     precision_at_k: list[float] = []
     hit_rates: list[float] = []
@@ -368,10 +510,18 @@ def evaluate_groups(
 
             k = min(config.top_k, len(future_returns))
             pred_top = np.argsort(scores)[-k:][::-1]
+            pred_bottom = np.argsort(scores)[:k]
             true_top = np.argsort(future_returns)[-k:][::-1]
             top_future_returns = future_returns[pred_top]
+            bottom_future_returns = future_returns[pred_bottom]
+            universe_return = float(future_returns.mean())
+            top_return = float(top_future_returns.mean())
+            bottom_return = float(bottom_future_returns.mean())
             top_returns.append(float(top_future_returns.mean()))
-            universe_returns.append(float(future_returns.mean()))
+            universe_returns.append(universe_return)
+            top_excess_returns.append(top_return - universe_return)
+            bottom_returns.append(bottom_return)
+            long_short_spreads.append(top_return - bottom_return)
             oracle_returns.append(float(future_returns[true_top].mean()))
             precision_at_k.append(float(len(set(pred_top) & set(true_top)) / k))
             hit_rates.append(float((top_future_returns > 0).mean()))
@@ -385,9 +535,21 @@ def evaluate_groups(
         "topk_return": float(np.mean(top_returns)) if top_returns else 0.0,
         "universe_return": float(np.mean(universe_returns)) if universe_returns else 0.0,
         "topk_excess_return": (
-            float(np.mean(top_returns) - np.mean(universe_returns))
-            if top_returns and universe_returns
+            float(np.mean(top_excess_returns))
+            if top_excess_returns
             else 0.0
+        ),
+        "topk_excess_median": (
+            float(np.median(top_excess_returns)) if top_excess_returns else 0.0
+        ),
+        "topk_excess_win_rate": (
+            float(np.mean(np.array(top_excess_returns) > 0))
+            if top_excess_returns
+            else 0.0
+        ),
+        "bottomk_return": float(np.mean(bottom_returns)) if bottom_returns else 0.0,
+        "long_short_spread": (
+            float(np.mean(long_short_spreads)) if long_short_spreads else 0.0
         ),
         "oracle_topk_return": float(np.mean(oracle_returns)) if oracle_returns else 0.0,
         "precision_at_k": float(np.mean(precision_at_k)) if precision_at_k else 0.0,
@@ -448,12 +610,18 @@ def save_checkpoint(
             "model_name": "attn_gru_ranker",
             "model_state_dict": model.state_dict(),
             "feature_cols": _fcols,
+            "feature_count": len(_fcols),
             "feature_version": getattr(args, "feature_version", "v2"),
             "window_size": WINDOW_SIZE,
             "window_mode": getattr(args, "window_mode", DEFAULT_WINDOW_MODE),
             "sample_filters": {
                 "min_capacity": float(getattr(args, "min_capacity", DEFAULT_MIN_CAPACITY)),
                 "min_vol_ma20": float(getattr(args, "min_vol_ma20", DEFAULT_MIN_VOL_MA20)),
+            },
+            "target_config": {
+                "target_cost_rate": float(getattr(args, "target_cost_rate", DEFAULT_TARGET_COST_RATE)),
+                "downside_penalty": float(getattr(args, "downside_penalty", DEFAULT_DOWNSIDE_PENALTY)),
+                "volatility_penalty": float(getattr(args, "volatility_penalty", DEFAULT_VOLATILITY_PENALTY)),
             },
             "target": args.target_mode,
             "target_mode": args.target_mode,
@@ -469,10 +637,14 @@ def save_checkpoint(
                 "window_mode": getattr(args, "window_mode", DEFAULT_WINDOW_MODE),
                 "min_capacity": float(getattr(args, "min_capacity", DEFAULT_MIN_CAPACITY)),
                 "min_vol_ma20": float(getattr(args, "min_vol_ma20", DEFAULT_MIN_VOL_MA20)),
+                "target_cost_rate": float(getattr(args, "target_cost_rate", DEFAULT_TARGET_COST_RATE)),
+                "downside_penalty": float(getattr(args, "downside_penalty", DEFAULT_DOWNSIDE_PENALTY)),
+                "volatility_penalty": float(getattr(args, "volatility_penalty", DEFAULT_VOLATILITY_PENALTY)),
                 "target_temperature": args.target_temperature,
                 "regression_weight": args.regression_weight,
                 "pairwise_weight": args.pairwise_weight,
                 "pairwise_gap": args.pairwise_gap,
+                "early_stop_metric": getattr(args, "early_stop_metric", "topk_excess_return"),
             },
         },
         model_path,
@@ -518,6 +690,9 @@ def train(args: argparse.Namespace) -> None:
         window_mode=args.window_mode,
         min_capacity=args.min_capacity,
         min_vol_ma20=args.min_vol_ma20,
+        target_cost_rate=args.target_cost_rate,
+        downside_penalty=args.downside_penalty,
+        volatility_penalty=args.volatility_penalty,
     )
     train_groups = [
         group
@@ -564,16 +739,22 @@ def train(args: argparse.Namespace) -> None:
         summary = {
             "mode": "final_fit",
             "model_path": str(args.model_path),
-        "processed_dir": str(args.processed_dir),
-        "train_splits": list(args.train_splits),
-        "target_mode": args.target_mode,
-        "window_mode": args.window_mode,
-        "sample_filters": {
-            "min_capacity": args.min_capacity,
-            "min_vol_ma20": args.min_vol_ma20,
-        },
-        "top_k": args.top_k,
-        "train": train_metrics,
+            "processed_dir": str(args.processed_dir),
+            "train_splits": list(args.train_splits),
+            "target_mode": args.target_mode,
+            "window_mode": args.window_mode,
+            "sample_filters": {
+                "min_capacity": args.min_capacity,
+                "min_vol_ma20": args.min_vol_ma20,
+            },
+            "target_config": {
+                "target_cost_rate": args.target_cost_rate,
+                "downside_penalty": args.downside_penalty,
+                "volatility_penalty": args.volatility_penalty,
+            },
+            "top_k": args.top_k,
+            "early_stop_metric": args.early_stop_metric,
+            "train": train_metrics,
         }
         args.summary_output.parent.mkdir(parents=True, exist_ok=True)
         args.summary_output.write_text(
@@ -620,12 +801,13 @@ def train(args: argparse.Namespace) -> None:
         }
         history.append(row)
 
-        val_score = val_metrics["topk_excess_return"]
+        val_score = val_metrics[args.early_stop_metric]
         improved = val_score > best_val_score
         marker = " ★" if improved else ""
         log.info(
             "Epoch %3d/%d train_loss=%.4f val_loss=%.4f "
-            "val_top%d=%.4f val_excess=%.4f val_ic=%.4f%s",
+            "val_top%d=%.4f val_excess=%.4f val_win=%.4f "
+            "val_ic=%.4f %s=%.4f%s",
             epoch,
             args.epochs,
             train_loss,
@@ -633,7 +815,10 @@ def train(args: argparse.Namespace) -> None:
             args.top_k,
             val_metrics["topk_return"],
             val_metrics["topk_excess_return"],
+            val_metrics["topk_excess_win_rate"],
             val_metrics["spearman_ic"],
+            args.early_stop_metric,
+            val_score,
             marker,
         )
 
@@ -667,9 +852,15 @@ def train(args: argparse.Namespace) -> None:
             "min_capacity": args.min_capacity,
             "min_vol_ma20": args.min_vol_ma20,
         },
+        "target_config": {
+            "target_cost_rate": args.target_cost_rate,
+            "downside_penalty": args.downside_penalty,
+            "volatility_penalty": args.volatility_penalty,
+        },
         "val_split": args.val_split,
         "test_split": args.test_split,
         "top_k": args.top_k,
+        "early_stop_metric": args.early_stop_metric,
         "val": val_metrics,
         "test": test_metrics,
         "predictions_output": str(args.predictions_output),
@@ -699,11 +890,30 @@ def evaluate(args: argparse.Namespace) -> None:
         checkpoint.get("window_mode", config_data.get("window_mode", args.window_mode))
     )
     sample_filters = checkpoint.get("sample_filters", {})
+    target_config = checkpoint.get("target_config", {})
     min_capacity = float(
         sample_filters.get("min_capacity", config_data.get("min_capacity", args.min_capacity))
     )
     min_vol_ma20 = float(
         sample_filters.get("min_vol_ma20", config_data.get("min_vol_ma20", args.min_vol_ma20))
+    )
+    target_cost_rate = float(
+        target_config.get(
+            "target_cost_rate",
+            config_data.get("target_cost_rate", args.target_cost_rate),
+        )
+    )
+    downside_penalty = float(
+        target_config.get(
+            "downside_penalty",
+            config_data.get("downside_penalty", args.downside_penalty),
+        )
+    )
+    volatility_penalty = float(
+        target_config.get(
+            "volatility_penalty",
+            config_data.get("volatility_penalty", args.volatility_penalty),
+        )
     )
     config = RankingConfig(
         top_k=args.top_k,
@@ -722,6 +932,9 @@ def evaluate(args: argparse.Namespace) -> None:
         window_mode=window_mode,
         min_capacity=min_capacity,
         min_vol_ma20=min_vol_ma20,
+        target_cost_rate=target_cost_rate,
+        downside_penalty=downside_penalty,
+        volatility_penalty=volatility_penalty,
     )
     val_metrics = evaluate_groups(model, groups.get(args.val_split, []), config, device)
     test_groups = groups.get(args.test_split, [])
@@ -737,7 +950,13 @@ def evaluate(args: argparse.Namespace) -> None:
             "min_capacity": min_capacity,
             "min_vol_ma20": min_vol_ma20,
         },
+        "target_config": {
+            "target_cost_rate": target_cost_rate,
+            "downside_penalty": downside_penalty,
+            "volatility_penalty": volatility_penalty,
+        },
         "top_k": args.top_k,
+        "checkpoint_early_stop_metric": config_data.get("early_stop_metric"),
         "val": val_metrics,
         "test": test_metrics,
         "predictions_output": str(args.predictions_output),
@@ -770,7 +989,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-mode",
         choices=TARGET_MODES,
         default=DEFAULT_TARGET_MODE,
-        help="future_return 使用絕對報酬；relative_return 使用當日相對股票池平均報酬",
+        help=(
+            "Stage 1 label mode. future_return/relative_return rank raw 5-day returns; "
+            "after_cost variants subtract round-trip cost; risk_adjusted variants also "
+            "penalize max_dd20 and vol20; rank_* variants train on same-day "
+            "centered percentile ranks for V5.6 robustness."
+        ),
     )
     parser.add_argument(
         "--window-mode",
@@ -794,9 +1018,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip ranking samples with 20-day average capacity below this threshold.",
     )
     parser.add_argument("--target-temperature", type=float, default=DEFAULT_TARGET_TEMPERATURE)
+    parser.add_argument(
+        "--target-cost-rate",
+        type=float,
+        default=DEFAULT_TARGET_COST_RATE,
+        help="Round-trip cost rate used by after-cost/risk-adjusted target modes.",
+    )
+    parser.add_argument(
+        "--downside-penalty",
+        type=float,
+        default=DEFAULT_DOWNSIDE_PENALTY,
+        help="Penalty multiplier for abs(max_dd20) in risk-adjusted target modes.",
+    )
+    parser.add_argument(
+        "--volatility-penalty",
+        type=float,
+        default=DEFAULT_VOLATILITY_PENALTY,
+        help="Penalty multiplier for vol20 in risk-adjusted target modes.",
+    )
     parser.add_argument("--regression-weight", type=float, default=DEFAULT_REGRESSION_WEIGHT)
     parser.add_argument("--pairwise-weight", type=float, default=DEFAULT_PAIRWISE_WEIGHT)
     parser.add_argument("--pairwise-gap", type=float, default=DEFAULT_PAIRWISE_GAP)
+    parser.add_argument(
+        "--early-stop-metric",
+        choices=EARLY_STOP_METRICS,
+        default="topk_excess_return",
+        help="Validation metric used to select the best checkpoint.",
+    )
     parser.add_argument(
         "--final-fit",
         action="store_true",
@@ -805,10 +1053,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument(
         "--feature-version",
-        choices=["v2", "v4"],
+        choices=["v2", "v4", "v54"],
         default="v4",
-        help="特徵版本：v2=12 個技術指標（預設），v4=19 個（含橫截面相對強弱）；"
-             "V4 需先執行 feature_engineer_v4.py 並搭配 --processed-dir data/processed_yahoo_v4",
+        help="特徵版本：v2=12 個技術指標，v4=19 個，v54=V4 + market-regime features；"
+             "v4/v54 需先執行 feature_engineer_v4.py",
     )
     return parser
 
@@ -836,6 +1084,12 @@ def main() -> None:
         raise ValueError("--min-capacity must be non-negative")
     if args.min_vol_ma20 < 0:
         raise ValueError("--min-vol-ma20 must be non-negative")
+    if args.target_cost_rate < 0:
+        raise ValueError("--target-cost-rate must be non-negative")
+    if args.downside_penalty < 0:
+        raise ValueError("--downside-penalty must be non-negative")
+    if args.volatility_penalty < 0:
+        raise ValueError("--volatility-penalty must be non-negative")
 
     if args.evaluate:
         evaluate(args)
