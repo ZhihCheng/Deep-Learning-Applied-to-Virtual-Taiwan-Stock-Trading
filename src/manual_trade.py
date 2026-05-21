@@ -7,6 +7,7 @@ import math
 import os
 import sys
 import time
+import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -41,6 +42,62 @@ DEFAULT_MIN_SCORE = 0.08
 DEFAULT_EXPECTED_RETURN_SCALE = 0.15
 DEFAULT_EXPECTED_RETURN_CAP_PCT = 12.0
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+
+
+def display_width(value: object) -> int:
+    """Return terminal display width, accounting for CJK full-width chars."""
+
+    text = "" if value is None else str(value)
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1
+    return width
+
+
+def pad_cell(value: object, width: int, *, align: str = "left") -> str:
+    """Pad one table cell to a terminal display width."""
+
+    text = "" if value is None else str(value)
+    padding = max(width - display_width(text), 0)
+    if align == "right":
+        return (" " * padding) + text
+    return text + (" " * padding)
+
+
+def print_table(
+    rows: list[dict[str, object]],
+    columns: list[tuple[str, str]],
+    *,
+    right_align: set[str] | None = None,
+) -> None:
+    """Print a compact ASCII table with width-aware alignment."""
+
+    if not rows:
+        print("(no rows)")
+        return
+
+    right_align = right_align or set()
+    widths: dict[str, int] = {}
+    for key, header in columns:
+        widths[key] = display_width(header)
+        for row in rows:
+            widths[key] = max(widths[key], display_width(row.get(key, "")))
+
+    def render_row(row: dict[str, object], *, header: bool = False) -> str:
+        cells = []
+        for key, label in columns:
+            align = "left" if header or key not in right_align else "right"
+            cells.append(
+                pad_cell(label if header else row.get(key, ""), widths[key], align=align)
+            )
+        return " | ".join(cells)
+
+    print(render_row({}, header=True))
+    print("-+-".join("-" * widths[key] for key, _ in columns))
+    for row in rows:
+        print(render_row(row))
 
 
 @dataclass(frozen=True)
@@ -902,6 +959,23 @@ def format_bool(value: bool) -> str:
     return "是" if value else "否"
 
 
+def format_account_summary_error(exc: BaseException) -> str:
+    """Build a concise, CLI-safe message for account summary failures."""
+
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        response = exc.response
+        status = response.status_code
+        reason = response.reason or "HTTP error"
+        url = response.url or "unknown URL"
+        return (
+            f"HTTP {status} {reason} from {url}. "
+            "The trading platform may be temporarily unavailable."
+        )
+    if isinstance(exc, requests.RequestException):
+        return f"Network/API request failed: {exc}"
+    return str(exc)
+
+
 def default_candidate_output(order_output: Path) -> Path:
     return order_output.with_name(f"{order_output.stem}_candidates.csv")
 
@@ -1109,7 +1183,25 @@ def print_candidate_snapshot(
         })
 
     print(f"\n=== 候選快照：分數前 {len(rows)} 檔 ===")
-    print(pd.DataFrame(rows).to_string(index=False))
+    print_table(
+        rows,
+        [
+            ("rank", "rank"),
+            ("code", "code"),
+            ("name", "name"),
+            ("selected", "selected"),
+            ("budget", "budget"),
+            ("score_ok", "score_ok"),
+            ("momentum", "momentum"),
+            ("reason", "reason"),
+            ("est_amount", "est_amount"),
+            ("5d", "5d"),
+            ("20d", "20d"),
+            ("60d", "60d"),
+            ("score", "score"),
+        ],
+        right_align={"rank", "est_amount", "5d", "20d", "60d", "score"},
+    )
 
 
 def print_fetch_issue_snapshot(
@@ -1132,7 +1224,17 @@ def print_fetch_issue_snapshot(
         for issue in sorted(fetch_issues, key=lambda item: item.code)[:limit]
     ]
     print(f"\n=== 資料未納入明細：前 {len(rows)} 筆 ===")
-    print(pd.DataFrame(rows).to_string(index=False))
+    print_table(
+        rows,
+        [
+            ("code", "code"),
+            ("name", "name"),
+            ("market", "market"),
+            ("yahoo", "yahoo"),
+            ("stage", "stage"),
+            ("reason", "reason"),
+        ],
+    )
 
 
 def print_order_table(plans: list[OrderPlan]) -> None:
@@ -1156,7 +1258,39 @@ def print_order_table(plans: list[OrderPlan]) -> None:
         }
         for plan in plans
     ]
-    print(pd.DataFrame(rows).to_string(index=False))
+    print_table(
+        rows,
+        [
+            ("rank", "rank"),
+            ("code", "code"),
+            ("name", "name"),
+            ("price", "price"),
+            ("limit", "limit"),
+            ("shares", "shares"),
+            ("amount", "amount"),
+            ("cash_after", "cash_after"),
+            ("exp_ret", "exp_ret"),
+            ("exp_profit", "exp_profit"),
+            ("5d", "5d"),
+            ("20d", "20d"),
+            ("60d", "60d"),
+            ("score", "score"),
+        ],
+        right_align={
+            "rank",
+            "price",
+            "limit",
+            "shares",
+            "amount",
+            "cash_after",
+            "exp_ret",
+            "exp_profit",
+            "5d",
+            "20d",
+            "60d",
+            "score",
+        },
+    )
 
 
 def write_report(plans: list[OrderPlan], output: Path) -> None:
@@ -1540,7 +1674,24 @@ def main() -> None:
     summary: dict[str, Any] = {}
     if args.execute or not args.no_cash_check:
         account, password = load_credentials()
-        summary = Get_User_Account_Summary(account, password)
+        try:
+            summary = Get_User_Account_Summary(account, password)
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            message = format_account_summary_error(exc)
+            if args.execute:
+                raise SystemExit(
+                    "ERROR: Cannot execute orders because account summary check failed. "
+                    f"{message}"
+                ) from exc
+            print(
+                "Warning: account summary check failed; "
+                f"using --starting-cash fallback ({format_currency(args.starting_cash)}). "
+                f"{message}"
+            )
+            summary = {
+                "available_balance": args.starting_cash,
+                "total_assets": args.starting_cash,
+            }
         print(
             "帳戶："
             f"可用餘額 {format_currency(summary.get('available_balance', 0))}，"

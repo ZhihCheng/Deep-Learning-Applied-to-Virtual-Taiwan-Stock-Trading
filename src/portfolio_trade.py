@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +30,56 @@ from stock_api import (  # noqa: E402
 LOT_SIZE = 1000
 YAHOO_CHART_URL = "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+
+
+def display_width(value: object) -> int:
+    """Return terminal display width, accounting for CJK full-width chars."""
+
+    text = "" if value is None else str(value)
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1
+    return width
+
+
+def pad_cell(value: object, width: int, *, align: str = "left") -> str:
+    """Pad one table cell to a terminal display width."""
+
+    text = "" if value is None else str(value)
+    padding = max(width - display_width(text), 0)
+    if align == "right":
+        return (" " * padding) + text
+    return text + (" " * padding)
+
+
+def print_table(
+    rows: list[dict[str, object]],
+    columns: list[tuple[str, str]],
+    *,
+    right_align: set[str] | None = None,
+) -> None:
+    """Print a compact ASCII table with width-aware alignment."""
+
+    right_align = right_align or set()
+    widths: dict[str, int] = {}
+    for key, header in columns:
+        widths[key] = display_width(header)
+        for row in rows:
+            widths[key] = max(widths[key], display_width(row.get(key, "")))
+
+    def render_row(row: dict[str, object], *, header: bool = False) -> str:
+        cells = []
+        for key, label in columns:
+            align = "left" if header or key not in right_align else "right"
+            cells.append(pad_cell(label if header else row.get(key, ""), widths[key], align=align))
+        return " | ".join(cells)
+
+    print(render_row({}, header=True))
+    print("-+-".join("-" * widths[key] for key, _ in columns))
+    for row in rows:
+        print(render_row(row))
 
 
 @dataclass(frozen=True)
@@ -333,15 +384,26 @@ def print_holdings(holdings: list[UserHolding], as_json: bool) -> None:
     if not holdings:
         print("No holdings.")
         return
-    print("stock_code stock_name shares average_price")
-    for holding in holdings:
-        average = "" if holding.average_price is None else f"{holding.average_price:.2f}"
-        print(
-            f"{holding.stock_code:<10} "
-            f"{holding.stock_name:<12} "
-            f"{holding.shares:<6} "
-            f"{average}"
-        )
+
+    table_rows = [
+        {
+            "stock_code": holding.stock_code,
+            "stock_name": holding.stock_name,
+            "shares": f"{holding.shares:,}",
+            "average_price": "" if holding.average_price is None else f"{holding.average_price:.2f}",
+        }
+        for holding in holdings
+    ]
+    print_table(
+        table_rows,
+        [
+            ("stock_code", "stock_code"),
+            ("stock_name", "stock_name"),
+            ("shares", "shares"),
+            ("average_price", "average_price"),
+        ],
+        right_align={"shares", "average_price"},
+    )
 
 
 def print_plans(plans: list[HoldingOrderPlan], as_json: bool) -> None:
@@ -354,27 +416,47 @@ def print_plans(plans: list[HoldingOrderPlan], as_json: bool) -> None:
     if not plans:
         print("No order plans.")
         return
-    print(
-        "side stock_code stock_name held order date low high close limit amount source executed success"
-    )
+
+    table_rows = []
     for plan in plans:
-        held = "" if plan.held_shares is None else str(plan.held_shares)
-        print(
-            f"{plan.side:<4} "
-            f"{plan.stock_code:<10} "
-            f"{plan.stock_name:<12} "
-            f"{held:<4} "
-            f"{plan.order_shares:<5} "
-            f"{plan.latest_date:<10} "
-            f"{plan.latest_low:<8.2f} "
-            f"{plan.latest_high:<8.2f} "
-            f"{plan.latest_close:<8.2f} "
-            f"{plan.limit_price:<8.2f} "
-            f"{plan.estimated_amount:<12.0f} "
-            f"{plan.data_source:<24} "
-            f"{plan.executed!s:<8} "
-            f"{'' if plan.success is None else plan.success}"
+        table_rows.append(
+            {
+                "side": plan.side,
+                "stock_code": plan.stock_code,
+                "stock_name": plan.stock_name,
+                "held": "" if plan.held_shares is None else f"{plan.held_shares:,}",
+                "order": f"{plan.order_shares:,}",
+                "date": plan.latest_date,
+                "low": f"{plan.latest_low:.2f}",
+                "high": f"{plan.latest_high:.2f}",
+                "close": f"{plan.latest_close:.2f}",
+                "limit": f"{plan.limit_price:.2f}",
+                "amount": f"{plan.estimated_amount:,.0f}",
+                "source": plan.data_source,
+                "executed": str(plan.executed),
+                "success": "" if plan.success is None else str(plan.success),
+            }
         )
+    print_table(
+        table_rows,
+        [
+            ("side", "side"),
+            ("stock_code", "stock_code"),
+            ("stock_name", "stock_name"),
+            ("held", "held"),
+            ("order", "order"),
+            ("date", "date"),
+            ("low", "low"),
+            ("high", "high"),
+            ("close", "close"),
+            ("limit", "limit"),
+            ("amount", "amount"),
+            ("source", "source"),
+            ("executed", "executed"),
+            ("success", "success"),
+        ],
+        right_align={"held", "order", "low", "high", "close", "limit", "amount"},
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
