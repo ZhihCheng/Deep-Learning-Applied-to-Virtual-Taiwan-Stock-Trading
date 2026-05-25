@@ -61,6 +61,7 @@ class V5BacktestConfig:
     split: str
     initial_cash: float
     top_k: int
+    candidate_pool_size: int | None
     max_positions: int
     rebalance_every: int
     max_position_pct: float
@@ -74,6 +75,14 @@ class V5BacktestConfig:
     hybrid_entry_min_score: float | None = None
     hybrid_entry_min_market_breadth5: float | None = None
     hybrid_entry_min_market_ret20: float | None = None
+    marketable_entry_offset_pct: float | None = None
+    marketable_entry_max_rank: int = 0
+    marketable_entry_min_score: float | None = None
+    marketable_entry_max_vol20: float | None = None
+    marketable_entry_max_range_pct: float | None = None
+    marketable_entry_min_volume_percentile: float | None = None
+    marketable_entry_min_market_breadth5: float | None = None
+    marketable_entry_min_market_ret20: float | None = None
     min_expected_edge_pct: float = 0.0
     min_predicted_range_pct: float = 0.0
     min_vol_ma20: float = 0.0
@@ -83,6 +92,9 @@ class V5BacktestConfig:
     min_market_ret20: float | None = None
     exclude_zero_volume: bool = False
     exclude_stale_close: bool = False
+    stop_loss_pct: float | None = None
+    take_profit_pct: float | None = None
+    max_holding_days: int | None = None
 
 
 @dataclass
@@ -113,6 +125,51 @@ def _as_timestamp(value: Any) -> pd.Timestamp:
     """Convert a value to a pandas Timestamp."""
 
     return pd.Timestamp(value)
+
+
+def _finite_float(value: Any) -> float | None:
+    """Convert a value to a finite float when possible."""
+
+    try:
+        value_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value_float):
+        return None
+    return value_float
+
+
+def _parse_optional_date(value: str | None, arg_name: str) -> pd.Timestamp | None:
+    """Parse an optional CLI date argument."""
+
+    if value is None:
+        return None
+    try:
+        return pd.Timestamp(value)
+    except ValueError as exc:
+        raise ValueError(f"{arg_name} must be a valid date, got {value!r}") from exc
+
+
+def _filter_by_signal_date(
+    frame: pd.DataFrame,
+    *,
+    start_date: pd.Timestamp | None,
+    end_date: pd.Timestamp | None,
+) -> pd.DataFrame:
+    """Filter a signal-like frame by inclusive signal date."""
+
+    if "date" not in frame.columns:
+        if start_date is None and end_date is None:
+            return frame
+        raise ValueError("Cannot apply date filter because frame has no 'date' column")
+
+    filtered = frame.copy()
+    filtered["date"] = pd.to_datetime(filtered["date"])
+    if start_date is not None:
+        filtered = filtered[filtered["date"] >= start_date]
+    if end_date is not None:
+        filtered = filtered[filtered["date"] <= end_date]
+    return filtered.reset_index(drop=True)
 
 
 def _prediction_error_metrics(meta: pd.DataFrame) -> dict[str, float]:
@@ -406,10 +463,11 @@ def _trade_gate_reasons(row: pd.Series, config: V5BacktestConfig) -> list[str]:
             if entry_reference is None:
                 reasons.append("missing_expected_edge")
                 return reasons
+            buy_offset, _ = _entry_limit_offset_pct(row, config)
             buy_limit = _limit_from_prediction(
                 entry_reference,
                 "BUY",
-                config.buy_limit_offset_pct,
+                buy_offset,
             )
             after_cost_edge = (
                 pred_high / buy_limit
@@ -470,18 +528,10 @@ def _trade_gate_reasons(row: pd.Series, config: V5BacktestConfig) -> list[str]:
 def _use_hybrid_close_entry(row: Any, config: V5BacktestConfig) -> bool:
     """Return whether hybrid entry should use close-limit instead of predicted-low."""
 
-    rank = _row_float(row, "rank") if not isinstance(row, pd.Series) else _series_float(row, "rank")
-    score = _row_float(row, "score") if not isinstance(row, pd.Series) else _series_float(row, "score")
-    breadth = (
-        _row_float(row, "market_breadth5")
-        if not isinstance(row, pd.Series)
-        else _series_float(row, "market_breadth5")
-    )
-    market_ret20 = (
-        _row_float(row, "market_ret20")
-        if not isinstance(row, pd.Series)
-        else _series_float(row, "market_ret20")
-    )
+    rank = _row_float(row, "rank")
+    score = _row_float(row, "score")
+    breadth = _row_float(row, "market_breadth5")
+    market_ret20 = _row_float(row, "market_ret20")
 
     rank_ok = (
         config.hybrid_entry_max_rank > 0
@@ -506,6 +556,71 @@ def _use_hybrid_close_entry(row: Any, config: V5BacktestConfig) -> bool:
     ):
         return False
     return True
+
+
+def _use_marketable_entry(row: Any, config: V5BacktestConfig) -> bool:
+    """Return whether a BUY candidate should use a marketable offset."""
+
+    if config.marketable_entry_offset_pct is None:
+        return False
+
+    rank = _row_float(row, "rank")
+    score = _row_float(row, "score")
+    vol20 = _row_float(row, "vol20")
+    range_pct = _row_float(row, "range_pct")
+    volume_percentile = _row_float(row, "vol_ratio_pct")
+    breadth = _row_float(row, "market_breadth5")
+    market_ret20 = _row_float(row, "market_ret20")
+
+    rank_ok = (
+        config.marketable_entry_max_rank > 0
+        and rank is not None
+        and rank <= config.marketable_entry_max_rank
+    )
+    score_ok = (
+        config.marketable_entry_min_score is not None
+        and score is not None
+        and score >= config.marketable_entry_min_score
+    )
+    if not rank_ok and not score_ok:
+        return False
+    if (
+        config.marketable_entry_max_vol20 is not None
+        and (vol20 is None or vol20 > config.marketable_entry_max_vol20)
+    ):
+        return False
+    if (
+        config.marketable_entry_max_range_pct is not None
+        and (range_pct is None or range_pct > config.marketable_entry_max_range_pct)
+    ):
+        return False
+    if (
+        config.marketable_entry_min_volume_percentile is not None
+        and (
+            volume_percentile is None
+            or volume_percentile < config.marketable_entry_min_volume_percentile
+        )
+    ):
+        return False
+    if (
+        config.marketable_entry_min_market_breadth5 is not None
+        and (breadth is None or breadth < config.marketable_entry_min_market_breadth5)
+    ):
+        return False
+    if (
+        config.marketable_entry_min_market_ret20 is not None
+        and (market_ret20 is None or market_ret20 < config.marketable_entry_min_market_ret20)
+    ):
+        return False
+    return True
+
+
+def _entry_limit_offset_pct(row: Any, config: V5BacktestConfig) -> tuple[float, bool]:
+    """Return the BUY offset for one candidate and whether it is conditional."""
+
+    if _use_marketable_entry(row, config):
+        return float(config.marketable_entry_offset_pct), True
+    return config.buy_limit_offset_pct, False
 
 
 def _entry_reference_price(row: Any, config: V5BacktestConfig) -> tuple[float | None, str]:
@@ -664,6 +779,88 @@ def _sell_order(
     return proceeds, order, trade
 
 
+def _protective_exit_order(
+    signal_date: pd.Timestamp,
+    stock_code: str,
+    position: V5Position,
+    row: Any | None,
+    day_index: int,
+    config: V5BacktestConfig,
+) -> tuple[float, dict[str, Any], dict[str, Any]] | None:
+    """Evaluate stop-loss, take-profit, and max-holding exits."""
+
+    if row is None:
+        return None
+
+    next_date = _as_timestamp(getattr(row, "next_date", signal_date))
+    true_low = _finite_float(getattr(row, "true_next_low", None))
+    true_high = _finite_float(getattr(row, "true_next_high", None))
+    true_close = _finite_float(getattr(row, "true_next_close", None))
+
+    reason: str | None = None
+    price_mode: str | None = None
+    execution_price: float | None = None
+    limit_price: float | None = None
+
+    if config.stop_loss_pct is not None:
+        stop_price = position.avg_cost * (1.0 - config.stop_loss_pct)
+        if true_low is not None and true_low <= stop_price:
+            reason = "stop_loss"
+            price_mode = "stop_loss"
+            execution_price = stop_price
+            limit_price = stop_price
+
+    if reason is None and config.take_profit_pct is not None:
+        take_price = position.avg_cost * (1.0 + config.take_profit_pct)
+        if true_high is not None and true_high >= take_price:
+            reason = "take_profit"
+            price_mode = "take_profit"
+            execution_price = take_price
+            limit_price = take_price
+
+    holding_days = day_index - position.entry_day_index
+    if (
+        reason is None
+        and config.max_holding_days is not None
+        and holding_days >= config.max_holding_days
+        and true_close is not None
+    ):
+        reason = "max_holding_period"
+        price_mode = "market_on_exit"
+        execution_price = true_close
+        limit_price = None
+
+    if reason is None or execution_price is None:
+        return None
+
+    order = _order_base(signal_date, next_date, stock_code, "SELL", reason, row)
+    order.update(
+        {
+            "filled": True,
+            "shares": position.shares,
+            "limit_price": None if limit_price is None else round(limit_price, 4),
+            "price_mode": price_mode,
+        }
+    )
+
+    gross = position.shares * execution_price
+    costs = gross * (SELL_FEE_RATE + SELL_TAX_RATE)
+    proceeds = gross - costs
+    pnl = proceeds - position.shares * position.avg_cost
+    trade = {
+        **order,
+        "date": next_date,
+        "price": round(execution_price, 4),
+        "amount": round(proceeds, 2),
+        "pnl": round(pnl, 2),
+        "entry_signal_date": position.entry_signal_date,
+        "entry_fill_date": position.entry_fill_date,
+        "entry_rank": position.entry_rank,
+        "entry_score": round(position.entry_score, 6),
+    }
+    return proceeds, order, trade
+
+
 def _buy_order(
     signal_date: pd.Timestamp,
     row: Any,
@@ -678,6 +875,9 @@ def _buy_order(
     order = _order_base(signal_date, next_date, stock_code, "BUY", "topk_rebalance", row)
     true_low = getattr(row, "true_next_low", None)
     reference_price, price_mode = _entry_reference_price(row, config)
+    buy_offset, marketable_entry = _entry_limit_offset_pct(row, config)
+    if marketable_entry:
+        price_mode = f"{price_mode}_marketable"
 
     if reference_price is None or not math.isfinite(float(reference_price)):
         order.update(
@@ -688,7 +888,7 @@ def _buy_order(
     limit_price = _limit_from_prediction(
         float(reference_price),
         "BUY",
-        config.buy_limit_offset_pct,
+        buy_offset,
     )
     if limit_price <= 0:
         order.update(
@@ -805,18 +1005,46 @@ def run_v5_backtest(
                 last_prices[str(row.stock_code)] = float(close)
 
         do_rebalance = should_rebalance(day_index, config.rebalance_every)
-        target_df = day_df.head(min(config.top_k, len(day_df)))
+        candidate_pool_size = max(
+            config.top_k,
+            config.candidate_pool_size or config.top_k,
+        )
+        target_df = day_df.head(min(candidate_pool_size, len(day_df)))
         if config.min_score is not None:
             target_df = target_df[target_df["score"] >= config.min_score]
         pre_gate_count = int(len(target_df))
         target_df, gate_reason_counts = _apply_trade_gates(target_df, config)
+        passed_count = int(len(target_df))
+        target_df = target_df.sort_values("rank").head(config.top_k)
         gate_stats["candidate_rows"] += pre_gate_count
-        gate_stats["passed_rows"] += int(len(target_df))
-        gate_stats["rejected_rows"] += pre_gate_count - int(len(target_df))
+        gate_stats["passed_rows"] += passed_count
+        gate_stats["selected_rows"] = int(gate_stats.get("selected_rows", 0)) + int(
+            len(target_df)
+        )
+        gate_stats["rejected_rows"] += pre_gate_count - passed_count
         for reason, count in gate_reason_counts.items():
             reason_counts = gate_stats["reason_counts"]
             reason_counts[reason] = int(reason_counts.get(reason, 0)) + int(count)
         target_codes = set(target_df["stock_code"].astype(str).tolist())
+
+        protective_exited_codes: set[str] = set()
+        for stock_code, position in list(positions.items()):
+            protective_result = _protective_exit_order(
+                signal_date,
+                stock_code,
+                position,
+                day_lookup.get(stock_code),
+                day_index,
+                config,
+            )
+            if protective_result is None:
+                continue
+            proceeds, order, trade = protective_result
+            order_rows.append(order)
+            cash += proceeds
+            trade_rows.append(trade)
+            positions.pop(stock_code)
+            protective_exited_codes.add(stock_code)
 
         if do_rebalance:
             for stock_code, position in list(positions.items()):
@@ -842,7 +1070,9 @@ def run_v5_backtest(
 
         if do_rebalance:
             buy_candidates = target_df[
-                ~target_df["stock_code"].astype(str).isin(positions.keys())
+                ~target_df["stock_code"].astype(str).isin(
+                    set(positions.keys()) | protective_exited_codes
+                )
             ].sort_values("rank")
             for row in buy_candidates.itertuples(index=False):
                 if len(positions) >= config.max_positions:
@@ -946,10 +1176,13 @@ def _fill_metrics(orders: pd.DataFrame) -> dict[str, Any]:
         else pd.DataFrame()
     )
     known_market_modes = {"market_on_exit"}
+    known_threshold_modes = {"stop_loss", "take_profit"}
     if "price_mode" in orders.columns:
         missing = orders[
             orders["limit_price"].isna()
-            & ~orders["price_mode"].astype(str).isin(known_market_modes)
+            & ~orders["price_mode"].astype(str).isin(
+                known_market_modes | known_threshold_modes
+            )
         ]
     else:
         missing = orders[orders["limit_price"].isna()]
@@ -1034,6 +1267,7 @@ def build_summary(
             "active": False,
             "candidate_rows": 0,
             "passed_rows": 0,
+            "selected_rows": 0,
             "rejected_rows": 0,
             "reason_counts": {},
         },
@@ -1047,6 +1281,7 @@ def build_summary(
         "strategy_config": {
             "split": config.split,
             "top_k": config.top_k,
+            "candidate_pool_size": config.candidate_pool_size,
             "max_positions": config.max_positions,
             "rebalance_every": config.rebalance_every,
             "max_position_pct": config.max_position_pct,
@@ -1060,6 +1295,20 @@ def build_summary(
             "hybrid_entry_min_score": config.hybrid_entry_min_score,
             "hybrid_entry_min_market_breadth5": config.hybrid_entry_min_market_breadth5,
             "hybrid_entry_min_market_ret20": config.hybrid_entry_min_market_ret20,
+            "marketable_entry_offset_pct": config.marketable_entry_offset_pct,
+            "marketable_entry_max_rank": config.marketable_entry_max_rank,
+            "marketable_entry_min_score": config.marketable_entry_min_score,
+            "marketable_entry_max_vol20": config.marketable_entry_max_vol20,
+            "marketable_entry_max_range_pct": config.marketable_entry_max_range_pct,
+            "marketable_entry_min_volume_percentile": (
+                config.marketable_entry_min_volume_percentile
+            ),
+            "marketable_entry_min_market_breadth5": (
+                config.marketable_entry_min_market_breadth5
+            ),
+            "marketable_entry_min_market_ret20": (
+                config.marketable_entry_min_market_ret20
+            ),
             "min_expected_edge_pct": config.min_expected_edge_pct,
             "min_predicted_range_pct": config.min_predicted_range_pct,
             "min_vol_ma20": config.min_vol_ma20,
@@ -1069,6 +1318,9 @@ def build_summary(
             "min_market_ret20": config.min_market_ret20,
             "exclude_zero_volume": config.exclude_zero_volume,
             "exclude_stale_close": config.exclude_stale_close,
+            "stop_loss_pct": config.stop_loss_pct,
+            "take_profit_pct": config.take_profit_pct,
+            "max_holding_days": config.max_holding_days,
         },
     }
 
@@ -1082,11 +1334,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--ranker-model-path", type=Path, default=DEFAULT_RANKER_MODEL)
     parser.add_argument("--price-model-path", type=Path, default=DEFAULT_PRICE_MODEL)
+    parser.add_argument(
+        "--signals-csv",
+        type=Path,
+        default=None,
+        help="Use an existing merged V5 signals CSV instead of running model inference.",
+    )
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR)
     parser.add_argument("--price-processed-dir", type=Path, default=PRICE_PROCESSED_DIR)
     parser.add_argument("--split", choices=["train", "val", "test"], default="test")
     parser.add_argument("--initial-cash", type=float, default=10_000_000)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument(
+        "--candidate-pool-size",
+        type=int,
+        default=None,
+        help="Optional pre-gate candidate pool size; defaults to --top-k.",
+    )
     parser.add_argument("--max-positions", type=int, default=5)
     parser.add_argument("--rebalance-every", type=int, default=5)
     parser.add_argument("--max-position-pct", type=float, default=0.20)
@@ -1133,6 +1397,54 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional market 20-day return floor for hybrid close-limit entries.",
+    )
+    parser.add_argument(
+        "--marketable-entry-offset-pct",
+        type=float,
+        default=None,
+        help="Conditional BUY offset used only when marketable-entry rules pass.",
+    )
+    parser.add_argument(
+        "--marketable-entry-max-rank",
+        type=int,
+        default=0,
+        help="Enable conditional marketable entry for ranks up to this value.",
+    )
+    parser.add_argument(
+        "--marketable-entry-min-score",
+        type=float,
+        default=None,
+        help="Enable conditional marketable entry when score is at least this value.",
+    )
+    parser.add_argument(
+        "--marketable-entry-max-vol20",
+        type=float,
+        default=None,
+        help="Optional vol20 cap for conditional marketable entry.",
+    )
+    parser.add_argument(
+        "--marketable-entry-max-range-pct",
+        type=float,
+        default=None,
+        help="Optional range_pct cap for conditional marketable entry.",
+    )
+    parser.add_argument(
+        "--marketable-entry-min-volume-percentile",
+        type=float,
+        default=None,
+        help="Optional vol_ratio_pct floor for conditional marketable entry.",
+    )
+    parser.add_argument(
+        "--marketable-entry-min-market-breadth5",
+        type=float,
+        default=None,
+        help="Optional market breadth floor for conditional marketable entry.",
+    )
+    parser.add_argument(
+        "--marketable-entry-min-market-ret20",
+        type=float,
+        default=None,
+        help="Optional market 20-day return floor for conditional marketable entry.",
     )
     parser.add_argument(
         "--min-expected-edge-pct",
@@ -1186,9 +1498,37 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="V5.5 gate: reject candidates with stale-close flag.",
     )
+    parser.add_argument(
+        "--stop-loss-pct",
+        type=float,
+        default=None,
+        help="Protective exit: sell if next low falls this fraction below average cost.",
+    )
+    parser.add_argument(
+        "--take-profit-pct",
+        type=float,
+        default=None,
+        help="Protective exit: sell if next high rises this fraction above average cost.",
+    )
+    parser.add_argument(
+        "--max-holding-days",
+        type=int,
+        default=None,
+        help="Protective exit: sell at next close after this many signal days.",
+    )
     parser.add_argument("--batch-size", type=int, default=2048)
     parser.add_argument("--target-clip", type=float, default=None)
     parser.add_argument("--limit-stocks", type=int, default=0)
+    parser.add_argument(
+        "--start-date",
+        default=None,
+        help="Inclusive signal-date filter for focused window backtests.",
+    )
+    parser.add_argument(
+        "--end-date",
+        default=None,
+        help="Inclusive signal-date filter for focused window backtests.",
+    )
     parser.add_argument(
         "--stage2-calibration-split",
         choices=["train", "val", "test"],
@@ -1225,6 +1565,8 @@ def main() -> None:
         raise ValueError("--initial-cash must be greater than 0")
     if args.top_k <= 0:
         raise ValueError("--top-k must be greater than 0")
+    if args.candidate_pool_size is not None and args.candidate_pool_size <= 0:
+        raise ValueError("--candidate-pool-size must be greater than 0")
     if args.max_positions <= 0:
         raise ValueError("--max-positions must be greater than 0")
     if args.rebalance_every <= 0:
@@ -1245,6 +1587,12 @@ def main() -> None:
         raise ValueError("--min-volume-percentile must be between 0 and 1")
     if args.max_entry_vol20 is not None and args.max_entry_vol20 <= 0:
         raise ValueError("--max-entry-vol20 must be greater than 0")
+    if args.stop_loss_pct is not None and args.stop_loss_pct <= 0:
+        raise ValueError("--stop-loss-pct must be greater than 0")
+    if args.take_profit_pct is not None and args.take_profit_pct <= 0:
+        raise ValueError("--take-profit-pct must be greater than 0")
+    if args.max_holding_days is not None and args.max_holding_days <= 0:
+        raise ValueError("--max-holding-days must be greater than 0")
     if args.min_market_breadth5 is not None and not 0 <= args.min_market_breadth5 <= 1:
         raise ValueError("--min-market-breadth5 must be between 0 and 1")
     if args.hybrid_entry_max_rank < 0:
@@ -1254,29 +1602,98 @@ def main() -> None:
         and not 0 <= args.hybrid_entry_min_market_breadth5 <= 1
     ):
         raise ValueError("--hybrid-entry-min-market-breadth5 must be between 0 and 1")
+    if (
+        args.marketable_entry_offset_pct is not None
+        and args.marketable_entry_offset_pct < args.buy_limit_offset_pct
+    ):
+        raise ValueError(
+            "--marketable-entry-offset-pct must be greater than or equal to "
+            "--buy-limit-offset-pct"
+        )
+    if args.marketable_entry_max_rank < 0:
+        raise ValueError("--marketable-entry-max-rank must be non-negative")
+    if (
+        args.marketable_entry_offset_pct is not None
+        and args.marketable_entry_max_rank <= 0
+        and args.marketable_entry_min_score is None
+    ):
+        raise ValueError(
+            "--marketable-entry-offset-pct requires --marketable-entry-max-rank "
+            "or --marketable-entry-min-score"
+        )
+    if (
+        args.marketable_entry_max_vol20 is not None
+        and args.marketable_entry_max_vol20 <= 0
+    ):
+        raise ValueError("--marketable-entry-max-vol20 must be greater than 0")
+    if (
+        args.marketable_entry_max_range_pct is not None
+        and not 0 <= args.marketable_entry_max_range_pct <= 1
+    ):
+        raise ValueError("--marketable-entry-max-range-pct must be between 0 and 1")
+    if (
+        args.marketable_entry_min_volume_percentile is not None
+        and not 0 <= args.marketable_entry_min_volume_percentile <= 1
+    ):
+        raise ValueError(
+            "--marketable-entry-min-volume-percentile must be between 0 and 1"
+        )
+    if (
+        args.marketable_entry_min_market_breadth5 is not None
+        and not 0 <= args.marketable_entry_min_market_breadth5 <= 1
+    ):
+        raise ValueError("--marketable-entry-min-market-breadth5 must be between 0 and 1")
+    start_date = _parse_optional_date(args.start_date, "--start-date")
+    end_date = _parse_optional_date(args.end_date, "--end-date")
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise ValueError("--start-date must be on or before --end-date")
 
-    rank_df, rank_checkpoint = build_ranker_prediction_frame(
-        args.ranker_model_path,
-        args.processed_dir,
-        args.split,
+    if args.signals_csv is not None:
+        signal_df = pd.read_csv(args.signals_csv, low_memory=False)
+        rank_checkpoint: dict[str, Any] = {}
+        price_checkpoint: dict[str, Any] = {}
+        price_df = pd.DataFrame()
+    else:
+        rank_df, rank_checkpoint = build_ranker_prediction_frame(
+            args.ranker_model_path,
+            args.processed_dir,
+            args.split,
+        )
+        price_df, price_checkpoint = build_price_prediction_frame(
+            args.price_model_path,
+            args.price_processed_dir,
+            args.split,
+            args.batch_size,
+            args.target_clip,
+            args.limit_stocks,
+            calibration_split=args.stage2_calibration_split,
+            manual_low_bias_pct=args.stage2_low_bias_pct,
+            manual_high_bias_pct=args.stage2_high_bias_pct,
+            calibration_strength=args.stage2_calibration_strength,
+        )
+        signal_df = merge_stage_predictions(rank_df, price_df)
+    raw_signal_rows = int(len(signal_df))
+    raw_signal_days = int(pd.to_datetime(signal_df["date"]).nunique())
+    signal_df = _filter_by_signal_date(
+        signal_df,
+        start_date=start_date,
+        end_date=end_date,
     )
-    price_df, price_checkpoint = build_price_prediction_frame(
-        args.price_model_path,
-        args.price_processed_dir,
-        args.split,
-        args.batch_size,
-        args.target_clip,
-        args.limit_stocks,
-        calibration_split=args.stage2_calibration_split,
-        manual_low_bias_pct=args.stage2_low_bias_pct,
-        manual_high_bias_pct=args.stage2_high_bias_pct,
-        calibration_strength=args.stage2_calibration_strength,
-    )
-    signal_df = merge_stage_predictions(rank_df, price_df)
+    if signal_df.empty:
+        raise ValueError("No signal rows remain after applying the date filter")
+    if args.signals_csv is not None:
+        stage2_output_df = signal_df.copy()
+    else:
+        stage2_output_df = _filter_by_signal_date(
+            price_df,
+            start_date=start_date,
+            end_date=end_date,
+        )
     config = V5BacktestConfig(
         split=args.split,
         initial_cash=args.initial_cash,
         top_k=args.top_k,
+        candidate_pool_size=args.candidate_pool_size,
         max_positions=args.max_positions,
         rebalance_every=args.rebalance_every,
         max_position_pct=args.max_position_pct,
@@ -1290,6 +1707,16 @@ def main() -> None:
         hybrid_entry_min_score=args.hybrid_entry_min_score,
         hybrid_entry_min_market_breadth5=args.hybrid_entry_min_market_breadth5,
         hybrid_entry_min_market_ret20=args.hybrid_entry_min_market_ret20,
+        marketable_entry_offset_pct=args.marketable_entry_offset_pct,
+        marketable_entry_max_rank=args.marketable_entry_max_rank,
+        marketable_entry_min_score=args.marketable_entry_min_score,
+        marketable_entry_max_vol20=args.marketable_entry_max_vol20,
+        marketable_entry_max_range_pct=args.marketable_entry_max_range_pct,
+        marketable_entry_min_volume_percentile=(
+            args.marketable_entry_min_volume_percentile
+        ),
+        marketable_entry_min_market_breadth5=args.marketable_entry_min_market_breadth5,
+        marketable_entry_min_market_ret20=args.marketable_entry_min_market_ret20,
         min_expected_edge_pct=args.min_expected_edge_pct,
         min_predicted_range_pct=args.min_predicted_range_pct,
         min_vol_ma20=args.min_vol_ma20,
@@ -1299,15 +1726,37 @@ def main() -> None:
         min_market_ret20=args.min_market_ret20,
         exclude_zero_volume=args.exclude_zero_volume,
         exclude_stale_close=args.exclude_stale_close,
+        stop_loss_pct=args.stop_loss_pct,
+        take_profit_pct=args.take_profit_pct,
+        max_holding_days=args.max_holding_days,
     )
     equity_curve, orders, trades, summary = run_v5_backtest(signal_df, config)
-    summary["model_paths"] = {
-        "ranker": str(args.ranker_model_path),
-        "price_range": str(args.price_model_path),
-    }
-    summary["processed_dirs"] = {
-        "ranker": str(args.processed_dir),
-        "price_range": str(args.price_processed_dir),
+    if args.signals_csv is None:
+        summary["model_paths"] = {
+            "ranker": str(args.ranker_model_path),
+            "price_range": str(args.price_model_path),
+        }
+        summary["processed_dirs"] = {
+            "ranker": str(args.processed_dir),
+            "price_range": str(args.price_processed_dir),
+        }
+    else:
+        summary["model_paths"] = {
+            "ranker": None,
+            "price_range": None,
+        }
+        summary["processed_dirs"] = {
+            "ranker": None,
+            "price_range": None,
+        }
+    summary["source_signals_csv"] = None if args.signals_csv is None else str(args.signals_csv)
+    summary["date_filter"] = {
+        "start_date": None if start_date is None else start_date.date().isoformat(),
+        "end_date": None if end_date is None else end_date.date().isoformat(),
+        "raw_signal_rows": raw_signal_rows,
+        "raw_signal_days": raw_signal_days,
+        "filtered_signal_rows": int(len(signal_df)),
+        "filtered_signal_days": int(signal_df["date"].nunique()),
     }
     summary["checkpoints"] = {
         "ranker": {
@@ -1333,7 +1782,7 @@ def main() -> None:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     prefix = args.output_prefix
     signal_df.to_csv(REPORT_DIR / f"{prefix}_signals.csv", index=False, encoding="utf-8-sig")
-    price_df.to_csv(
+    stage2_output_df.to_csv(
         REPORT_DIR / f"{prefix}_stage2_predictions.csv",
         index=False,
         encoding="utf-8-sig",

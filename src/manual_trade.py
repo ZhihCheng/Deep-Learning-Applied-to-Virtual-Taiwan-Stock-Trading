@@ -645,6 +645,59 @@ def update_cash_after_orders(
         plan.cash_after_order = cash
 
 
+def resolve_effective_order_budget(
+    max_order_value: float,
+    starting_cash: float | None,
+    side: str,
+    allow_cash_overrun: bool,
+) -> float:
+    """Resolve the strict total budget used for order selection."""
+
+    budget_candidates: list[float] = []
+    if max_order_value > 0:
+        budget_candidates.append(max_order_value)
+    if (
+        side == "buy"
+        and starting_cash is not None
+        and starting_cash > 0
+        and not allow_cash_overrun
+    ):
+        budget_candidates.append(starting_cash)
+    return min(budget_candidates) if budget_candidates else 0.0
+
+
+def enforce_buy_cash_limit(
+    plans: list[OrderPlan],
+    starting_cash: float | None,
+    *,
+    allow_cash_overrun: bool,
+) -> tuple[list[OrderPlan], list[OrderPlan]]:
+    """Drop buy plans that would exceed cash after estimated fees."""
+
+    if allow_cash_overrun or starting_cash is None:
+        return plans, []
+    if not plans or any(plan.side != "buy" for plan in plans):
+        return plans, []
+
+    kept: list[OrderPlan] = []
+    dropped: list[OrderPlan] = []
+    cash = starting_cash
+    for plan in plans:
+        impact = plan.estimated_amount + estimate_transaction_costs(
+            plan.estimated_amount,
+            plan.side,
+        )
+        if impact <= cash:
+            kept.append(plan)
+            cash -= impact
+        else:
+            plan.cash_after_order = None
+            dropped.append(plan)
+
+    update_cash_after_orders(kept, starting_cash)
+    return kept, dropped
+
+
 def primary_filter_reasons(trend: TrendRecord) -> list[str]:
     """列出未通過主動能篩選的原因。"""
     reasons: list[str] = []
@@ -680,6 +733,7 @@ def analyze_selection(
     side: str,
     price_buffer_pct: float,
     min_score: float,
+    allow_budget_overshoot: bool = False,
 ) -> SelectionResult:
     """依總金額上限與動能規則選出下單候選，並保留篩選診斷。"""
     score_passed = [
@@ -729,6 +783,9 @@ def analyze_selection(
         amount = estimated_order_amount(trend, side, stock_shares, price_buffer_pct)
         if max_order_value > 0 and current_total + amount > max_order_value:
             # 判斷加上這筆是否比不加更接近目標總額（允許稍微超額，但不允許超額太多）
+            if not allow_budget_overshoot:
+                over_budget.append(trend)
+                continue
             if (current_total + amount) - max_order_value > max_order_value - current_total:
                 over_budget.append(trend)
                 continue
@@ -747,6 +804,9 @@ def analyze_selection(
 
         amount = estimated_order_amount(trend, side, stock_shares, price_buffer_pct)
         if max_order_value > 0 and current_total + amount > max_order_value:
+            if not allow_budget_overshoot:
+                over_budget.append(trend)
+                continue
             if (current_total + amount) - max_order_value > max_order_value - current_total:
                 over_budget.append(trend)
                 continue
@@ -1054,14 +1114,21 @@ def print_analysis_summary(
     plans: list[OrderPlan],
     total_amount: float,
     starting_cash: float | None,
+    cash_dropped_plans: list[OrderPlan] | None = None,
 ) -> None:
     """印出交易設計與篩選漏斗。"""
     support_counts = symbol_support_counts(codes, symbol_map)
     issue_counts = Counter(issue.stage for issue in fetch_issues)
     diagnostics = selection.diagnostics
+    effective_order_budget = resolve_effective_order_budget(
+        args.max_order_value,
+        starting_cash,
+        args.side,
+        args.allow_cash_overrun,
+    )
     per_order_limit = (
-        "不限制" if args.max_order_value <= 0
-        else format_currency(args.max_order_value)
+        "不限制" if effective_order_budget <= 0
+        else format_currency(effective_order_budget)
     )
 
     print("\n=== 交易設計與篩選流程 ===")
@@ -1126,6 +1193,11 @@ def print_analysis_summary(
     print(f"起始/可用現金：{format_optional_currency(starting_cash)}")
     if plans:
         print(f"下單後預估剩餘現金：{format_optional_currency(plans[-1].cash_after_order)}")
+    if cash_dropped_plans:
+        print(
+            "Cash cap filtered after allocation: "
+            f"{len(cash_dropped_plans)} dropped, {len(plans)} final order(s)."
+        )
     print_shortfall_reason(selection, fetch_issues)
 
 
@@ -1138,12 +1210,14 @@ def print_candidate_snapshot(
     max_order_value: float,
     min_score: float,
     limit: int,
+    cash_dropped_plans: list[OrderPlan] | None = None,
 ) -> None:
     """印出分數最高候選的診斷快照。"""
     if limit <= 0 or not trends:
         return
 
     selected_codes = {trend.code for trend in selection.selected}
+    cash_dropped_codes = {plan.code for plan in (cash_dropped_plans or [])}
     over_budget_codes = {trend.code for trend in selection.over_budget}
     below_score_codes = {trend.code for trend in selection.below_score}
     rows = []
@@ -1163,11 +1237,18 @@ def print_candidate_snapshot(
             over_budget_codes,
             below_score_codes,
         )
+        if trend.code in cash_dropped_codes:
+            block_reasons.append("cash_limited")
         rows.append({
             "rank": rank,
             "code": trend.code,
             "name": trend.name,
-            "selected": format_bool(trend.code in selected_codes),
+            "selected": format_bool(
+                trend.code in selected_codes and trend.code not in cash_dropped_codes
+            ),
+            "cash_status": (
+                "cash_limited" if trend.code in cash_dropped_codes else "ok"
+            ),
             "budget": (
                 "超額" if max_order_value > 0 and trend.code in over_budget_codes
                 else "可"
@@ -1190,6 +1271,7 @@ def print_candidate_snapshot(
             ("code", "code"),
             ("name", "name"),
             ("selected", "selected"),
+            ("cash_status", "cash_status"),
             ("budget", "budget"),
             ("score_ok", "score_ok"),
             ("momentum", "momentum"),
@@ -1311,6 +1393,8 @@ def write_candidate_report(
     expected_return_scale: float,
     expected_return_cap_pct: float,
     output: Path,
+    final_plans: list[OrderPlan] | None = None,
+    cash_dropped_plans: list[OrderPlan] | None = None,
 ) -> None:
     """寫出所有成功取價股票的候選診斷 CSV。"""
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1320,6 +1404,11 @@ def write_candidate_report(
     }
     selected_primary = {trend.code for trend in selection.selected_from_primary}
     selected_fallback = {trend.code for trend in selection.selected_from_fallback}
+    final_order_rank = {
+        plan.code: rank
+        for rank, plan in enumerate(final_plans or [], start=1)
+    }
+    cash_dropped_codes = {plan.code for plan in (cash_dropped_plans or [])}
     primary_codes = {trend.code for trend in selection.primary}
     over_budget_codes = {trend.code for trend in selection.over_budget}
     below_score_codes = {trend.code for trend in selection.below_score}
@@ -1356,6 +1445,8 @@ def write_candidate_report(
         rows.append({
             "score_rank": rank,
             "selected_rank": selected_rank.get(trend.code, ""),
+            "final_order_rank": final_order_rank.get(trend.code, ""),
+            "final_selected": trend.code in final_order_rank,
             "selection_source": source,
             "code": trend.code,
             "name": trend.name,
@@ -1371,9 +1462,13 @@ def write_candidate_report(
             "stock_shares": stock_shares,
             "estimated_amount": amount,
             "budget_status": (
-                "over_budget"
-                if max_order_value > 0 and trend.code in over_budget_codes
-                else "ok"
+                "cash_limited"
+                if trend.code in cash_dropped_codes
+                else (
+                    "over_budget"
+                    if max_order_value > 0 and trend.code in over_budget_codes
+                    else "ok"
+                )
             ),
             "score_threshold": min_score,
             "score_pass": trend.code not in below_score_codes,
@@ -1412,6 +1507,7 @@ def write_analysis_report(
     candidate_output: Path,
     output: Path,
     starting_cash: float | None,
+    cash_dropped_plans: list[OrderPlan] | None = None,
 ) -> None:
     """寫出篩選流程 JSON 摘要。"""
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1427,6 +1523,13 @@ def write_analysis_report(
             "stock_shares": args.stock_shares,
             "lot_size": LOT_SIZE,
             "max_order_value": args.max_order_value,
+            "effective_order_budget": resolve_effective_order_budget(
+                args.max_order_value,
+                starting_cash,
+                args.side,
+                args.allow_cash_overrun,
+            ),
+            "allow_cash_overrun": args.allow_cash_overrun,
             "min_score": args.min_score,
             "intraday": args.intraday,
             "range_position_weight": args.range_position_weight,
@@ -1453,8 +1556,12 @@ def write_analysis_report(
             ],
         },
         "selection": asdict(selection.diagnostics),
+        "selection_selected_codes": [trend.code for trend in selection.selected],
         "selected_codes": [plan.code for plan in plans],
         "selected_orders": [asdict(plan) for plan in plans],
+        "cash_dropped_codes": [
+            plan.code for plan in (cash_dropped_plans or [])
+        ],
         "total_amount": total_amount,
         "starting_or_available_cash": starting_cash,
         "cash_after_all_orders": (
@@ -1571,6 +1678,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="畫面上最多顯示幾筆候選/錯誤診斷，完整資料會寫入檔案",
     )
     parser.add_argument("--no-cash-check", action="store_true")
+    parser.add_argument(
+        "--allow-cash-overrun",
+        action="store_true",
+        help=(
+            "Allow buy dry-runs to exceed available/starting cash. "
+            "Never recommended with --execute."
+        ),
+    )
     parser.add_argument("--execute", action="store_true")
     parser.add_argument(
         "--output",
@@ -1616,6 +1731,8 @@ def main() -> None:
         raise ValueError("--expected-return-cap-pct 不可為負")
     if args.diagnostic_limit < 0:
         raise ValueError("--diagnostic-limit 不可為負")
+    if args.execute and args.allow_cash_overrun:
+        raise ValueError("--allow-cash-overrun cannot be used with --execute")
 
     price_buffer_ratio = args.price_buffer_pct / 100
     candidate_output = args.candidate_output or default_candidate_output(args.output)
@@ -1634,40 +1751,6 @@ def main() -> None:
     )
     if not trends:
         raise RuntimeError("沒有取得任何股票趨勢資料")
-
-    selection_shares = 1 if args.auto_allocate else args.stock_shares
-
-    selection = analyze_selection(
-        trends,
-        args.limit,
-        selection_shares,
-        args.max_order_value,
-        args.side,
-        price_buffer_ratio,
-        args.min_score,
-    )
-
-    if args.auto_allocate and args.max_order_value > 0:
-        shares_map = allocate_shares(
-            selection.selected,
-            args.max_order_value,
-            args.side,
-            price_buffer_ratio,
-            args.expected_return_scale,
-            args.expected_return_cap_pct,
-        )
-    else:
-        shares_map = None
-
-    plans = build_order_plans(
-        selection.selected,
-        args.side,
-        args.stock_shares,
-        price_buffer_ratio,
-        args.expected_return_scale,
-        args.expected_return_cap_pct,
-        shares_map,
-    )
 
     account = ""
     password = ""
@@ -1703,9 +1786,73 @@ def main() -> None:
         starting_cash = float(summary.get("available_balance", 0))
     elif args.starting_cash > 0:
         starting_cash = args.starting_cash
-    update_cash_after_orders(plans, starting_cash)
 
+    effective_order_budget = resolve_effective_order_budget(
+        args.max_order_value,
+        starting_cash,
+        args.side,
+        args.allow_cash_overrun,
+    )
+    if (
+        args.side == "buy"
+        and starting_cash is not None
+        and not args.allow_cash_overrun
+        and args.max_order_value > 0
+        and effective_order_budget < args.max_order_value
+    ):
+        print(
+            "Cash cap applied: "
+            f"selection budget reduced from {format_currency(args.max_order_value)} "
+            f"to {format_currency(effective_order_budget)}."
+        )
+
+    selection_shares = 1 if args.auto_allocate else args.stock_shares
+
+    selection = analyze_selection(
+        trends,
+        args.limit,
+        selection_shares,
+        effective_order_budget,
+        args.side,
+        price_buffer_ratio,
+        args.min_score,
+        allow_budget_overshoot=False,
+    )
+
+    if args.auto_allocate and effective_order_budget > 0:
+        shares_map = allocate_shares(
+            selection.selected,
+            effective_order_budget,
+            args.side,
+            price_buffer_ratio,
+            args.expected_return_scale,
+            args.expected_return_cap_pct,
+        )
+    else:
+        shares_map = None
+
+    plans = build_order_plans(
+        selection.selected,
+        args.side,
+        args.stock_shares,
+        price_buffer_ratio,
+        args.expected_return_scale,
+        args.expected_return_cap_pct,
+        shares_map,
+    )
+    update_cash_after_orders(plans, starting_cash)
+    plans, cash_dropped_plans = enforce_buy_cash_limit(
+        plans,
+        starting_cash,
+        allow_cash_overrun=args.allow_cash_overrun,
+    )
     total_amount = sum(plan.estimated_amount for plan in plans)
+    if cash_dropped_plans:
+        dropped_codes = ", ".join(plan.code for plan in cash_dropped_plans)
+        print(
+            "Cash cap dropped unaffordable buy plan(s): "
+            f"{dropped_codes}. Use --allow-cash-overrun for research dry-runs only."
+        )
     if args.side == "buy" and starting_cash is not None:
         if total_amount > starting_cash:
             message = (
@@ -1726,6 +1873,7 @@ def main() -> None:
         plans,
         total_amount,
         starting_cash,
+        cash_dropped_plans,
     )
     print_fetch_issue_snapshot(fetch_issues, args.diagnostic_limit)
     print_candidate_snapshot(
@@ -1734,9 +1882,10 @@ def main() -> None:
         args.side,
         args.stock_shares,
         price_buffer_ratio,
-        args.max_order_value,
+        effective_order_budget,
         args.min_score,
         args.diagnostic_limit,
+        cash_dropped_plans,
     )
 
     print("\n=== 下單計畫 ===")
@@ -1755,11 +1904,13 @@ def main() -> None:
         args.side,
         args.stock_shares,
         price_buffer_ratio,
-        args.max_order_value,
+        effective_order_budget,
         args.min_score,
         args.expected_return_scale,
         args.expected_return_cap_pct,
         candidate_output,
+        plans,
+        cash_dropped_plans,
     )
     write_analysis_report(
         args,
@@ -1773,6 +1924,7 @@ def main() -> None:
         candidate_output,
         analysis_output,
         starting_cash,
+        cash_dropped_plans,
     )
     print(f"已輸出下單計畫：{args.output}")
     print(f"已輸出候選診斷：{candidate_output}")

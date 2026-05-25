@@ -9,6 +9,7 @@ config.local.*
 *.pem
 *.key
 *.crt
+*.md
 
 # Local assistant/editor metadata
 .agents/

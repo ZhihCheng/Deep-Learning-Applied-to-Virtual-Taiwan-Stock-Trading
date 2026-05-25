@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 from dataclasses import asdict, dataclass
@@ -21,8 +20,13 @@ from stock_api import (  # noqa: E402
     Sell_Stock,
     get_stock_info,
 )
-
-LOT_SIZE = 1000
+from order_utils import (  # noqa: E402
+    LOT_SIZE,
+    estimate_fee,
+    estimate_tax,
+    is_valid_tick,
+    tick_size,
+)
 DEFAULT_LOG_DIR = ROOT_DIR / "reports"
 
 
@@ -76,32 +80,7 @@ def read_stock_name(stock_code: str) -> str:
     return str(info.get("name") or "")
 
 
-def estimate_fee(principal: float) -> float:
-    return max(20.0, principal * 0.001425)
-
-
-def estimate_tax(principal: float, side: str) -> float:
-    return principal * 0.003 if side == "sell" else 0.0
-
-
-def tick_size(price: float) -> float:
-    if price < 10:
-        return 0.01
-    if price < 50:
-        return 0.05
-    if price < 100:
-        return 0.1
-    if price < 500:
-        return 0.5
-    if price < 1000:
-        return 1.0
-    return 5.0
-
-
-def is_valid_tick(price: float) -> bool:
-    step = tick_size(price)
-    units = price / step
-    return math.isclose(units, round(units), abs_tol=1e-8)
+# estimate_fee, estimate_tax, tick_size, is_valid_tick 已移至 order_utils.py
 
 
 def build_order(side: str, stock_code: str, lots: int, limit_price: float) -> ManualOrder:

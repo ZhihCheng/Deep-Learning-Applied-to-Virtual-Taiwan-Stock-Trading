@@ -127,6 +127,7 @@ def run_sweep(args: argparse.Namespace) -> tuple[pd.DataFrame, dict[str, Any]]:
             split=args.split,
             initial_cash=args.initial_cash,
             top_k=args.top_k,
+            candidate_pool_size=None,
             max_positions=args.max_positions,
             rebalance_every=args.rebalance_every,
             max_position_pct=args.max_position_pct,

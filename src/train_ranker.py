@@ -5,7 +5,9 @@ The classification baseline predicts Sell/Hold/Buy for each stock in isolation.
 This script trains a daily cross-sectional ranking objective, which better
 matches the trading task: "pick the best K stocks from the target universe
 each day". V5.2 adds target modes that can align Stage 1 with trading costs
-and downside risk instead of ranking only by raw future_return.
+and downside risk instead of ranking only by raw future_return. V5.6.1 adds
+execution-aware targets that only reward returns a configured next-day entry
+policy could realistically fill.
 
 Usage:
     python src/train_ranker.py
@@ -84,9 +86,15 @@ TARGET_MODES = (
     "relative_after_cost",
     "risk_adjusted_return",
     "relative_risk_adjusted",
+    "execution_return",
+    "relative_execution_return",
+    "execution_risk_adjusted",
+    "relative_execution_risk_adjusted",
     "rank_future_return",
     "rank_after_cost",
     "rank_risk_adjusted",
+    "rank_execution_return",
+    "rank_execution_risk_adjusted",
 )
 DEFAULT_WINDOW_MODE = "current_day"
 WINDOW_MODES = ("previous_day", "current_day")
@@ -95,6 +103,7 @@ DEFAULT_MIN_VOL_MA20 = 0.0
 DEFAULT_TARGET_COST_RATE = 0.001425 + 0.001425 + 0.003
 DEFAULT_DOWNSIDE_PENALTY = 0.5
 DEFAULT_VOLATILITY_PENALTY = 0.0
+DEFAULT_EXECUTION_ENTRY_OFFSET_PCT = 0.0
 EARLY_STOP_METRICS = (
     "topk_excess_return",
     "topk_excess_win_rate",
@@ -179,12 +188,65 @@ def _centered_percentile_rank(values: np.ndarray) -> np.ndarray:
     return (ranks - 0.5).astype(np.float32)
 
 
+def _is_execution_target_mode(target_mode: str) -> bool:
+    """Return whether a target mode needs next-day execution labels."""
+
+    return target_mode in {
+        "execution_return",
+        "relative_execution_return",
+        "rank_execution_return",
+        "execution_risk_adjusted",
+        "relative_execution_risk_adjusted",
+        "rank_execution_risk_adjusted",
+    }
+
+
+def _is_execution_risk_adjusted_target_mode(target_mode: str) -> bool:
+    """Return whether an execution-aware target also subtracts risk penalties."""
+
+    return target_mode in {
+        "execution_risk_adjusted",
+        "relative_execution_risk_adjusted",
+        "rank_execution_risk_adjusted",
+    }
+
+
+def _execution_return_targets(
+    rows: list[dict[str, Any]],
+    target_cost_rate: float,
+    execution_entry_offset_pct: float,
+) -> np.ndarray:
+    """Approximate return realized by a next-day close-based limit entry.
+
+    The label rewards a row only when the next day's low trades at or below
+    close * (1 + execution_entry_offset_pct).  Filled rows use the configured
+    entry price as the cost basis and the existing 5-day close-to-close
+    future_return as the exit proxy; unfilled rows receive a neutral 0 target.
+    """
+
+    offset = float(execution_entry_offset_pct)
+    close = np.array([row["close"] for row in rows], dtype=np.float32)
+    next_low = np.array([row["next_low"] for row in rows], dtype=np.float32)
+    future_returns = np.array([row["future_return"] for row in rows], dtype=np.float32)
+    entry_prices = close * (1.0 + offset)
+    fillable = (
+        (close > 0.0)
+        & (entry_prices > 0.0)
+        & np.isfinite(next_low)
+        & (next_low <= entry_prices)
+    )
+    future_close = close * (1.0 + future_returns)
+    entry_based_returns = (future_close / entry_prices) - 1.0 - float(target_cost_rate)
+    return np.where(fillable, entry_based_returns, 0.0).astype(np.float32)
+
+
 def _build_group_targets(
     rows: list[dict[str, Any]],
     target_mode: str,
     target_cost_rate: float,
     downside_penalty: float,
     volatility_penalty: float,
+    execution_entry_offset_pct: float,
 ) -> np.ndarray:
     """Build the Stage 1 training target for one signal-date cross-section."""
 
@@ -217,6 +279,26 @@ def _build_group_targets(
             - float(downside_penalty) * max_dd20
             - float(volatility_penalty) * vol20
         )
+    elif _is_execution_target_mode(target_mode):
+        targets = _execution_return_targets(
+            rows,
+            target_cost_rate=target_cost_rate,
+            execution_entry_offset_pct=execution_entry_offset_pct,
+        )
+        if _is_execution_risk_adjusted_target_mode(target_mode):
+            max_dd20 = np.array(
+                [max(0.0, -_finite_or_zero(row.get("max_dd20"))) for row in rows],
+                dtype=np.float32,
+            )
+            vol20 = np.array(
+                [max(0.0, _finite_or_zero(row.get("vol20"))) for row in rows],
+                dtype=np.float32,
+            )
+            targets = (
+                targets
+                - float(downside_penalty) * max_dd20
+                - float(volatility_penalty) * vol20
+            )
     else:
         raise ValueError(f"--target-mode 必須是 {', '.join(TARGET_MODES)}")
 
@@ -238,6 +320,7 @@ def load_grouped_data(
     target_cost_rate: float = DEFAULT_TARGET_COST_RATE,
     downside_penalty: float = DEFAULT_DOWNSIDE_PENALTY,
     volatility_penalty: float = DEFAULT_VOLATILITY_PENALTY,
+    execution_entry_offset_pct: float = DEFAULT_EXECUTION_ENTRY_OFFSET_PCT,
 ) -> dict[str, list[DailyGroup]]:
     """Load processed parquet files into date-grouped ranking samples.
 
@@ -254,8 +337,10 @@ def load_grouped_data(
         target_cost_rate: round-trip cost subtracted by cost-aware targets.
         downside_penalty: multiplier for 20-day max drawdown in risk-adjusted targets.
         volatility_penalty: multiplier for 20-day volatility in risk-adjusted targets.
+        execution_entry_offset_pct: buy-limit offset used by execution-aware targets.
     """
     local_cols = feature_cols if feature_cols is not None else list(FEATURE_COLS)
+    execution_target = _is_execution_target_mode(target_mode)
 
     if target_mode not in TARGET_MODES:
         raise ValueError(f"--target-mode 必須是 {', '.join(TARGET_MODES)}")
@@ -267,6 +352,7 @@ def load_grouped_data(
         or target_cost_rate < 0
         or downside_penalty < 0
         or volatility_penalty < 0
+        or execution_entry_offset_pct < 0
     ):
         raise ValueError("filters, costs, and penalties must be non-negative")
 
@@ -293,6 +379,11 @@ def load_grouped_data(
             errors="coerce",
         ).to_numpy(dtype=float)
         close_arr = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+        next_low_arr = (
+            pd.to_numeric(df["low"], errors="coerce").shift(-1).to_numpy(dtype=float)
+            if execution_target
+            else np.full(len(df), np.nan, dtype=float)
+        )
         split_arr = df["split"].astype(str).to_numpy()
         date_arr = pd.to_datetime(df["date"]).dt.date.astype(str).to_numpy()
         code_arr = df["stock_code_id"].astype(str).to_numpy()
@@ -322,6 +413,9 @@ def load_grouped_data(
             future_return = float(future_return_arr[idx])
             if not np.isfinite(future_return):
                 continue
+            next_low = float(next_low_arr[idx])
+            if execution_target and not np.isfinite(next_low):
+                continue
             if min_capacity > 0 and capacity_arr is not None:
                 capacity = float(capacity_arr[idx])
                 if not np.isfinite(capacity) or capacity < min_capacity:
@@ -343,6 +437,7 @@ def load_grouped_data(
                     "close": float(close_arr[idx]),
                     "X": window.astype(np.float32),
                     "future_return": future_return,
+                    "next_low": next_low,
                     "max_dd20": _finite_or_zero(max_dd20_arr[idx]),
                     "vol20": _finite_or_zero(vol20_arr[idx]),
                 }
@@ -362,6 +457,7 @@ def load_grouped_data(
             target_cost_rate=target_cost_rate,
             downside_penalty=downside_penalty,
             volatility_penalty=volatility_penalty,
+            execution_entry_offset_pct=execution_entry_offset_pct,
         )
         grouped[split].append(
             DailyGroup(
@@ -622,6 +718,13 @@ def save_checkpoint(
                 "target_cost_rate": float(getattr(args, "target_cost_rate", DEFAULT_TARGET_COST_RATE)),
                 "downside_penalty": float(getattr(args, "downside_penalty", DEFAULT_DOWNSIDE_PENALTY)),
                 "volatility_penalty": float(getattr(args, "volatility_penalty", DEFAULT_VOLATILITY_PENALTY)),
+                "execution_entry_offset_pct": float(
+                    getattr(
+                        args,
+                        "execution_entry_offset_pct",
+                        DEFAULT_EXECUTION_ENTRY_OFFSET_PCT,
+                    )
+                ),
             },
             "target": args.target_mode,
             "target_mode": args.target_mode,
@@ -640,6 +743,13 @@ def save_checkpoint(
                 "target_cost_rate": float(getattr(args, "target_cost_rate", DEFAULT_TARGET_COST_RATE)),
                 "downside_penalty": float(getattr(args, "downside_penalty", DEFAULT_DOWNSIDE_PENALTY)),
                 "volatility_penalty": float(getattr(args, "volatility_penalty", DEFAULT_VOLATILITY_PENALTY)),
+                "execution_entry_offset_pct": float(
+                    getattr(
+                        args,
+                        "execution_entry_offset_pct",
+                        DEFAULT_EXECUTION_ENTRY_OFFSET_PCT,
+                    )
+                ),
                 "target_temperature": args.target_temperature,
                 "regression_weight": args.regression_weight,
                 "pairwise_weight": args.pairwise_weight,
@@ -693,6 +803,7 @@ def train(args: argparse.Namespace) -> None:
         target_cost_rate=args.target_cost_rate,
         downside_penalty=args.downside_penalty,
         volatility_penalty=args.volatility_penalty,
+        execution_entry_offset_pct=args.execution_entry_offset_pct,
     )
     train_groups = [
         group
@@ -751,6 +862,7 @@ def train(args: argparse.Namespace) -> None:
                 "target_cost_rate": args.target_cost_rate,
                 "downside_penalty": args.downside_penalty,
                 "volatility_penalty": args.volatility_penalty,
+                "execution_entry_offset_pct": args.execution_entry_offset_pct,
             },
             "top_k": args.top_k,
             "early_stop_metric": args.early_stop_metric,
@@ -856,6 +968,7 @@ def train(args: argparse.Namespace) -> None:
             "target_cost_rate": args.target_cost_rate,
             "downside_penalty": args.downside_penalty,
             "volatility_penalty": args.volatility_penalty,
+            "execution_entry_offset_pct": args.execution_entry_offset_pct,
         },
         "val_split": args.val_split,
         "test_split": args.test_split,
@@ -915,6 +1028,15 @@ def evaluate(args: argparse.Namespace) -> None:
             config_data.get("volatility_penalty", args.volatility_penalty),
         )
     )
+    execution_entry_offset_pct = float(
+        target_config.get(
+            "execution_entry_offset_pct",
+            config_data.get(
+                "execution_entry_offset_pct",
+                args.execution_entry_offset_pct,
+            ),
+        )
+    )
     config = RankingConfig(
         top_k=args.top_k,
         target_temperature=float(config_data.get("target_temperature", args.target_temperature)),
@@ -935,6 +1057,7 @@ def evaluate(args: argparse.Namespace) -> None:
         target_cost_rate=target_cost_rate,
         downside_penalty=downside_penalty,
         volatility_penalty=volatility_penalty,
+        execution_entry_offset_pct=execution_entry_offset_pct,
     )
     val_metrics = evaluate_groups(model, groups.get(args.val_split, []), config, device)
     test_groups = groups.get(args.test_split, [])
@@ -954,6 +1077,7 @@ def evaluate(args: argparse.Namespace) -> None:
             "target_cost_rate": target_cost_rate,
             "downside_penalty": downside_penalty,
             "volatility_penalty": volatility_penalty,
+            "execution_entry_offset_pct": execution_entry_offset_pct,
         },
         "top_k": args.top_k,
         "checkpoint_early_stop_metric": config_data.get("early_stop_metric"),
@@ -992,7 +1116,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Stage 1 label mode. future_return/relative_return rank raw 5-day returns; "
             "after_cost variants subtract round-trip cost; risk_adjusted variants also "
-            "penalize max_dd20 and vol20; rank_* variants train on same-day "
+            "penalize max_dd20 and vol20; execution_return variants reward only "
+            "next-day fillable entries; execution_risk_adjusted combines both; "
+            "rank_* variants train on same-day "
             "centered percentile ranks for V5.6 robustness."
         ),
     )
@@ -1035,6 +1161,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_VOLATILITY_PENALTY,
         help="Penalty multiplier for vol20 in risk-adjusted target modes.",
+    )
+    parser.add_argument(
+        "--execution-entry-offset-pct",
+        type=float,
+        default=DEFAULT_EXECUTION_ENTRY_OFFSET_PCT,
+        help=(
+            "Entry limit offset for execution_return targets. 0.0 models "
+            "close-limit entry; 0.01 models a +1%% marketable-style entry."
+        ),
     )
     parser.add_argument("--regression-weight", type=float, default=DEFAULT_REGRESSION_WEIGHT)
     parser.add_argument("--pairwise-weight", type=float, default=DEFAULT_PAIRWISE_WEIGHT)
@@ -1090,6 +1225,8 @@ def main() -> None:
         raise ValueError("--downside-penalty must be non-negative")
     if args.volatility_penalty < 0:
         raise ValueError("--volatility-penalty must be non-negative")
+    if args.execution_entry_offset_pct < 0:
+        raise ValueError("--execution-entry-offset-pct must be non-negative")
 
     if args.evaluate:
         evaluate(args)

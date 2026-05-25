@@ -138,6 +138,12 @@ def build_ranker_prediction_frame(
     volatility_penalty = float(
         target_config.get("volatility_penalty", hyper.get("volatility_penalty", 0.0))
     )
+    execution_entry_offset_pct = float(
+        target_config.get(
+            "execution_entry_offset_pct",
+            hyper.get("execution_entry_offset_pct", 0.0),
+        )
+    )
     feature_cols: list[str] = list(checkpoint.get("feature_cols", []))
     groups = load_grouped_data(
         processed_dir,
@@ -150,6 +156,7 @@ def build_ranker_prediction_frame(
         target_cost_rate=target_cost_rate,
         downside_penalty=downside_penalty,
         volatility_penalty=volatility_penalty,
+        execution_entry_offset_pct=execution_entry_offset_pct,
     )
     split_groups = groups.get(split, [])
     if not split_groups:

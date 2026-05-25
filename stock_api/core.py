@@ -44,7 +44,9 @@ def _trading_endpoint(path: str) -> str:
 
 
 def _platform_login_url() -> str:
-    return _required_env_url(SIM_STOCK_LOGIN_URL_ENV)
+    url = _required_env_url(SIM_STOCK_LOGIN_URL_ENV)
+    return f"{url}/"
+
 
 
 def _platform_origin() -> str:

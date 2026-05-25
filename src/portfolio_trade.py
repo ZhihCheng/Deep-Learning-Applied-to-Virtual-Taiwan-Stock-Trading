@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 import unicodedata
@@ -26,8 +25,13 @@ from stock_api import (  # noqa: E402
     get_taiwan_stock_data,
     get_stock_market,
 )
-
-LOT_SIZE = 1000
+from order_utils import (  # noqa: E402
+    LOT_SIZE,
+    estimate_fee,
+    estimate_tax,
+    round_to_tick,
+    tick_size,
+)
 YAHOO_CHART_URL = "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
@@ -98,6 +102,9 @@ class HoldingOrderPlan:
     data_source: str
     limit_price: float
     estimated_amount: float
+    estimated_fee: float = 0.0
+    estimated_tax: float = 0.0
+    estimated_cash_change: float = 0.0
     executed: bool = False
     success: bool | None = None
 
@@ -113,33 +120,7 @@ def load_credentials() -> tuple[str, str]:
     return account, password
 
 
-def tick_size(price: float) -> float:
-    """Taiwan stock tick size used by the simulator order price."""
-
-    if price < 10:
-        return 0.01
-    if price < 50:
-        return 0.05
-    if price < 100:
-        return 0.1
-    if price < 500:
-        return 0.5
-    if price < 1000:
-        return 1.0
-    return 5.0
-
-
-def round_to_tick(price: float, side: str) -> float:
-    """Round limit prices to a valid tick.
-
-    Buy orders round down so they stay at/below the target low. Sell orders
-    round up so they stay at/above the target high.
-    """
-
-    step = tick_size(price)
-    if side == "buy":
-        return math.floor(price / step) * step
-    return math.ceil(price / step) * step
+# tick_size, round_to_tick 已移至 order_utils.py
 
 
 def get_latest_market_row(stock_code: str, lookback_days: int) -> dict[str, Any]:
@@ -288,6 +269,13 @@ def build_sell_high_plans(
                 data_source=market["source"],
                 limit_price=limit_price,
                 estimated_amount=limit_price * shares * LOT_SIZE,
+                estimated_fee=estimate_fee(limit_price * shares * LOT_SIZE),
+                estimated_tax=estimate_tax(limit_price * shares * LOT_SIZE, "sell"),
+                estimated_cash_change=(
+                    limit_price * shares * LOT_SIZE
+                    - estimate_fee(limit_price * shares * LOT_SIZE)
+                    - estimate_tax(limit_price * shares * LOT_SIZE, "sell")
+                ),
             )
         )
     return plans
@@ -319,6 +307,9 @@ def build_buy_low_plan(
         data_source=market["source"],
         limit_price=limit_price,
         estimated_amount=limit_price * order_shares * LOT_SIZE,
+        estimated_fee=estimate_fee(limit_price * order_shares * LOT_SIZE),
+        estimated_tax=0.0,
+        estimated_cash_change=-(limit_price * order_shares * LOT_SIZE + estimate_fee(limit_price * order_shares * LOT_SIZE)),
     )
 
 
@@ -432,6 +423,9 @@ def print_plans(plans: list[HoldingOrderPlan], as_json: bool) -> None:
                 "close": f"{plan.latest_close:.2f}",
                 "limit": f"{plan.limit_price:.2f}",
                 "amount": f"{plan.estimated_amount:,.0f}",
+                "fee": f"{plan.estimated_fee:,.0f}",
+                "tax": f"{plan.estimated_tax:,.0f}",
+                "net": f"{abs(plan.estimated_cash_change):,.0f}",
                 "source": plan.data_source,
                 "executed": str(plan.executed),
                 "success": "" if plan.success is None else str(plan.success),
@@ -451,11 +445,14 @@ def print_plans(plans: list[HoldingOrderPlan], as_json: bool) -> None:
             ("close", "close"),
             ("limit", "limit"),
             ("amount", "amount"),
+            ("fee", "fee"),
+            ("tax", "tax"),
+            ("net", "net_cash"),
             ("source", "source"),
             ("executed", "executed"),
             ("success", "success"),
         ],
-        right_align={"held", "order", "low", "high", "close", "limit", "amount"},
+        right_align={"held", "order", "low", "high", "close", "limit", "amount", "fee", "tax", "net"},
     )
 
 
