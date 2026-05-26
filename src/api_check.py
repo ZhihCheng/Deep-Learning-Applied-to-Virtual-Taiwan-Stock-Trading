@@ -30,8 +30,8 @@ from stock_api import get_taiwan_stock_data, Get_User_Stocks
 ACCOUNT  = os.getenv("STOCK_API_ACCOUNT", "")
 PASSWORD = os.getenv("STOCK_API_PASSWORD", "")
 
-PASS = "✅ PASS"
-FAIL = "❌ FAIL"
+PASS = "PASS"
+FAIL = "FAIL"
 
 results: list[tuple[str, str, str]] = []  # (name, status, detail)
 
@@ -102,7 +102,7 @@ if __name__ == "__main__":
     print(f"\n通過：{pass_count}/{len(results)}  耗時：{elapsed:.1f}s")
 
     if pass_count < len(results):
-        print("\n⚠️  部分測試失敗，請確認網路 / .env 設定後再執行 data_collector.py")
+        print("\n部分測試失敗，請確認網路 / .env 設定後再執行 data_collector.py")
         sys.exit(1)
     else:
         print("\n🚀  全部通過！可以執行完整資料下載：")

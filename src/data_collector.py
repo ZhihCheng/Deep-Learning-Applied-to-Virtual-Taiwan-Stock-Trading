@@ -289,11 +289,11 @@ def collect_all(
                      f"test={split_counts.get('test', 0)}")
 
             save_parquet(df, out_path)
-            log.info(f"  ✅ 儲存：{out_path.relative_to(ROOT_DIR)}")
+            log.info(f"  儲存：{out_path.relative_to(ROOT_DIR)}")
             success_count += 1
         else:
             failed.append((code, name))
-            log.warning(f"  ❌ 下載失敗 {code} {name}")
+            log.warning(f"  下載失敗 {code} {name}")
 
         # 每筆之間額外間隔（fetchers 內部已有 2s rate limit）
         if i < total:

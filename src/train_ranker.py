@@ -90,11 +90,14 @@ TARGET_MODES = (
     "relative_execution_return",
     "execution_risk_adjusted",
     "relative_execution_risk_adjusted",
+    "realized_path_return",
+    "relative_realized_path_return",
     "rank_future_return",
     "rank_after_cost",
     "rank_risk_adjusted",
     "rank_execution_return",
     "rank_execution_risk_adjusted",
+    "rank_realized_path_return",
 )
 DEFAULT_WINDOW_MODE = "current_day"
 WINDOW_MODES = ("previous_day", "current_day")
@@ -104,6 +107,9 @@ DEFAULT_TARGET_COST_RATE = 0.001425 + 0.001425 + 0.003
 DEFAULT_DOWNSIDE_PENALTY = 0.5
 DEFAULT_VOLATILITY_PENALTY = 0.0
 DEFAULT_EXECUTION_ENTRY_OFFSET_PCT = 0.0
+DEFAULT_REALIZED_PATH_HORIZON_DAYS = 5
+DEFAULT_REALIZED_PATH_TAKE_PROFIT_PCT = 0.02
+DEFAULT_REALIZED_PATH_STOP_LOSS_PCT = 0.0
 EARLY_STOP_METRICS = (
     "topk_excess_return",
     "topk_excess_win_rate",
@@ -211,6 +217,24 @@ def _is_execution_risk_adjusted_target_mode(target_mode: str) -> bool:
     }
 
 
+def _is_realized_path_target_mode(target_mode: str) -> bool:
+    """Return whether a target mode simulates post-entry OHLC path outcomes."""
+
+    return target_mode in {
+        "realized_path_return",
+        "relative_realized_path_return",
+        "rank_realized_path_return",
+    }
+
+
+def _needs_next_day_execution_data(target_mode: str) -> bool:
+    """Return whether labels need at least next-day low fillability data."""
+
+    return _is_execution_target_mode(target_mode) or _is_realized_path_target_mode(
+        target_mode
+    )
+
+
 def _execution_return_targets(
     rows: list[dict[str, Any]],
     target_cost_rate: float,
@@ -240,6 +264,68 @@ def _execution_return_targets(
     return np.where(fillable, entry_based_returns, 0.0).astype(np.float32)
 
 
+def _realized_path_return_targets(
+    rows: list[dict[str, Any]],
+    target_cost_rate: float,
+    execution_entry_offset_pct: float,
+    realized_path_horizon_days: int,
+    realized_path_take_profit_pct: float,
+    realized_path_stop_loss_pct: float,
+) -> np.ndarray:
+    """Simulate a simple filled-trade path target from future OHLC data.
+
+    The target uses next-day limit fillability for entry, then walks forward
+    over the configured horizon. Protective exits are evaluated from the day
+    after entry onward, matching the current backtest shape where a position
+    cannot be exited before it exists in the next signal loop.
+    """
+
+    horizon = int(realized_path_horizon_days)
+    entry_offset = float(execution_entry_offset_pct)
+    take_profit_pct = float(realized_path_take_profit_pct)
+    stop_loss_pct = float(realized_path_stop_loss_pct)
+    cost_rate = float(target_cost_rate)
+
+    targets: list[float] = []
+    for row in rows:
+        close = float(row["close"])
+        lows = np.asarray(row["future_lows"], dtype=np.float32)
+        highs = np.asarray(row["future_highs"], dtype=np.float32)
+        closes = np.asarray(row["future_closes"], dtype=np.float32)
+        if (
+            close <= 0.0
+            or len(lows) < horizon
+            or len(highs) < horizon
+            or len(closes) < horizon
+            or not np.isfinite(lows).all()
+            or not np.isfinite(highs).all()
+            or not np.isfinite(closes).all()
+        ):
+            targets.append(0.0)
+            continue
+
+        entry_price = close * (1.0 + entry_offset)
+        if entry_price <= 0.0 or lows[0] > entry_price:
+            targets.append(0.0)
+            continue
+
+        exit_price = float(closes[horizon - 1])
+        for day_offset in range(1, horizon):
+            if stop_loss_pct > 0.0:
+                stop_price = entry_price * (1.0 - stop_loss_pct)
+                if lows[day_offset] <= stop_price:
+                    exit_price = stop_price
+                    break
+            if take_profit_pct > 0.0:
+                take_price = entry_price * (1.0 + take_profit_pct)
+                if highs[day_offset] >= take_price:
+                    exit_price = take_price
+                    break
+
+        targets.append((exit_price / entry_price) - 1.0 - cost_rate)
+    return np.asarray(targets, dtype=np.float32)
+
+
 def _build_group_targets(
     rows: list[dict[str, Any]],
     target_mode: str,
@@ -247,6 +333,9 @@ def _build_group_targets(
     downside_penalty: float,
     volatility_penalty: float,
     execution_entry_offset_pct: float,
+    realized_path_horizon_days: int,
+    realized_path_take_profit_pct: float,
+    realized_path_stop_loss_pct: float,
 ) -> np.ndarray:
     """Build the Stage 1 training target for one signal-date cross-section."""
 
@@ -299,6 +388,15 @@ def _build_group_targets(
                 - float(downside_penalty) * max_dd20
                 - float(volatility_penalty) * vol20
             )
+    elif _is_realized_path_target_mode(target_mode):
+        targets = _realized_path_return_targets(
+            rows,
+            target_cost_rate=target_cost_rate,
+            execution_entry_offset_pct=execution_entry_offset_pct,
+            realized_path_horizon_days=realized_path_horizon_days,
+            realized_path_take_profit_pct=realized_path_take_profit_pct,
+            realized_path_stop_loss_pct=realized_path_stop_loss_pct,
+        )
     else:
         raise ValueError(f"--target-mode 必須是 {', '.join(TARGET_MODES)}")
 
@@ -321,6 +419,9 @@ def load_grouped_data(
     downside_penalty: float = DEFAULT_DOWNSIDE_PENALTY,
     volatility_penalty: float = DEFAULT_VOLATILITY_PENALTY,
     execution_entry_offset_pct: float = DEFAULT_EXECUTION_ENTRY_OFFSET_PCT,
+    realized_path_horizon_days: int = DEFAULT_REALIZED_PATH_HORIZON_DAYS,
+    realized_path_take_profit_pct: float = DEFAULT_REALIZED_PATH_TAKE_PROFIT_PCT,
+    realized_path_stop_loss_pct: float = DEFAULT_REALIZED_PATH_STOP_LOSS_PCT,
 ) -> dict[str, list[DailyGroup]]:
     """Load processed parquet files into date-grouped ranking samples.
 
@@ -338,9 +439,13 @@ def load_grouped_data(
         downside_penalty: multiplier for 20-day max drawdown in risk-adjusted targets.
         volatility_penalty: multiplier for 20-day volatility in risk-adjusted targets.
         execution_entry_offset_pct: buy-limit offset used by execution-aware targets.
+        realized_path_horizon_days: holding-path horizon used by realized-path targets.
+        realized_path_take_profit_pct: optional take-profit threshold for realized-path targets.
+        realized_path_stop_loss_pct: optional stop-loss threshold for realized-path targets.
     """
     local_cols = feature_cols if feature_cols is not None else list(FEATURE_COLS)
-    execution_target = _is_execution_target_mode(target_mode)
+    execution_target = _needs_next_day_execution_data(target_mode)
+    realized_path_target = _is_realized_path_target_mode(target_mode)
 
     if target_mode not in TARGET_MODES:
         raise ValueError(f"--target-mode 必須是 {', '.join(TARGET_MODES)}")
@@ -353,8 +458,13 @@ def load_grouped_data(
         or downside_penalty < 0
         or volatility_penalty < 0
         or execution_entry_offset_pct < 0
+        or realized_path_horizon_days <= 0
+        or realized_path_take_profit_pct < 0
+        or realized_path_stop_loss_pct < 0
     ):
-        raise ValueError("filters, costs, and penalties must be non-negative")
+        raise ValueError(
+            "filters, costs, penalties, and realized-path settings are invalid"
+        )
 
     parquet_files = sorted(processed_dir.glob("*.parquet"))
     if not parquet_files:
@@ -379,8 +489,10 @@ def load_grouped_data(
             errors="coerce",
         ).to_numpy(dtype=float)
         close_arr = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+        high_arr = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
+        low_arr = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
         next_low_arr = (
-            pd.to_numeric(df["low"], errors="coerce").shift(-1).to_numpy(dtype=float)
+            pd.Series(low_arr).shift(-1).to_numpy(dtype=float)
             if execution_target
             else np.full(len(df), np.nan, dtype=float)
         )
@@ -416,6 +528,25 @@ def load_grouped_data(
             next_low = float(next_low_arr[idx])
             if execution_target and not np.isfinite(next_low):
                 continue
+            future_lows = np.empty(0, dtype=np.float32)
+            future_highs = np.empty(0, dtype=np.float32)
+            future_closes = np.empty(0, dtype=np.float32)
+            if realized_path_target:
+                end_idx = idx + int(realized_path_horizon_days)
+                if end_idx >= len(df):
+                    continue
+                future_lows = low_arr[idx + 1: end_idx + 1].astype(np.float32)
+                future_highs = high_arr[idx + 1: end_idx + 1].astype(np.float32)
+                future_closes = close_arr[idx + 1: end_idx + 1].astype(np.float32)
+                if (
+                    len(future_lows) < realized_path_horizon_days
+                    or len(future_highs) < realized_path_horizon_days
+                    or len(future_closes) < realized_path_horizon_days
+                    or not np.isfinite(future_lows).all()
+                    or not np.isfinite(future_highs).all()
+                    or not np.isfinite(future_closes).all()
+                ):
+                    continue
             if min_capacity > 0 and capacity_arr is not None:
                 capacity = float(capacity_arr[idx])
                 if not np.isfinite(capacity) or capacity < min_capacity:
@@ -438,6 +569,9 @@ def load_grouped_data(
                     "X": window.astype(np.float32),
                     "future_return": future_return,
                     "next_low": next_low,
+                    "future_lows": future_lows,
+                    "future_highs": future_highs,
+                    "future_closes": future_closes,
                     "max_dd20": _finite_or_zero(max_dd20_arr[idx]),
                     "vol20": _finite_or_zero(vol20_arr[idx]),
                 }
@@ -458,6 +592,9 @@ def load_grouped_data(
             downside_penalty=downside_penalty,
             volatility_penalty=volatility_penalty,
             execution_entry_offset_pct=execution_entry_offset_pct,
+            realized_path_horizon_days=realized_path_horizon_days,
+            realized_path_take_profit_pct=realized_path_take_profit_pct,
+            realized_path_stop_loss_pct=realized_path_stop_loss_pct,
         )
         grouped[split].append(
             DailyGroup(
@@ -725,6 +862,27 @@ def save_checkpoint(
                         DEFAULT_EXECUTION_ENTRY_OFFSET_PCT,
                     )
                 ),
+                "realized_path_horizon_days": int(
+                    getattr(
+                        args,
+                        "realized_path_horizon_days",
+                        DEFAULT_REALIZED_PATH_HORIZON_DAYS,
+                    )
+                ),
+                "realized_path_take_profit_pct": float(
+                    getattr(
+                        args,
+                        "realized_path_take_profit_pct",
+                        DEFAULT_REALIZED_PATH_TAKE_PROFIT_PCT,
+                    )
+                ),
+                "realized_path_stop_loss_pct": float(
+                    getattr(
+                        args,
+                        "realized_path_stop_loss_pct",
+                        DEFAULT_REALIZED_PATH_STOP_LOSS_PCT,
+                    )
+                ),
             },
             "target": args.target_mode,
             "target_mode": args.target_mode,
@@ -748,6 +906,27 @@ def save_checkpoint(
                         args,
                         "execution_entry_offset_pct",
                         DEFAULT_EXECUTION_ENTRY_OFFSET_PCT,
+                    )
+                ),
+                "realized_path_horizon_days": int(
+                    getattr(
+                        args,
+                        "realized_path_horizon_days",
+                        DEFAULT_REALIZED_PATH_HORIZON_DAYS,
+                    )
+                ),
+                "realized_path_take_profit_pct": float(
+                    getattr(
+                        args,
+                        "realized_path_take_profit_pct",
+                        DEFAULT_REALIZED_PATH_TAKE_PROFIT_PCT,
+                    )
+                ),
+                "realized_path_stop_loss_pct": float(
+                    getattr(
+                        args,
+                        "realized_path_stop_loss_pct",
+                        DEFAULT_REALIZED_PATH_STOP_LOSS_PCT,
                     )
                 ),
                 "target_temperature": args.target_temperature,
@@ -804,6 +983,9 @@ def train(args: argparse.Namespace) -> None:
         downside_penalty=args.downside_penalty,
         volatility_penalty=args.volatility_penalty,
         execution_entry_offset_pct=args.execution_entry_offset_pct,
+        realized_path_horizon_days=args.realized_path_horizon_days,
+        realized_path_take_profit_pct=args.realized_path_take_profit_pct,
+        realized_path_stop_loss_pct=args.realized_path_stop_loss_pct,
     )
     train_groups = [
         group
@@ -863,6 +1045,9 @@ def train(args: argparse.Namespace) -> None:
                 "downside_penalty": args.downside_penalty,
                 "volatility_penalty": args.volatility_penalty,
                 "execution_entry_offset_pct": args.execution_entry_offset_pct,
+                "realized_path_horizon_days": args.realized_path_horizon_days,
+                "realized_path_take_profit_pct": args.realized_path_take_profit_pct,
+                "realized_path_stop_loss_pct": args.realized_path_stop_loss_pct,
             },
             "top_k": args.top_k,
             "early_stop_metric": args.early_stop_metric,
@@ -969,6 +1154,9 @@ def train(args: argparse.Namespace) -> None:
             "downside_penalty": args.downside_penalty,
             "volatility_penalty": args.volatility_penalty,
             "execution_entry_offset_pct": args.execution_entry_offset_pct,
+            "realized_path_horizon_days": args.realized_path_horizon_days,
+            "realized_path_take_profit_pct": args.realized_path_take_profit_pct,
+            "realized_path_stop_loss_pct": args.realized_path_stop_loss_pct,
         },
         "val_split": args.val_split,
         "test_split": args.test_split,
@@ -1037,6 +1225,33 @@ def evaluate(args: argparse.Namespace) -> None:
             ),
         )
     )
+    realized_path_horizon_days = int(
+        target_config.get(
+            "realized_path_horizon_days",
+            config_data.get(
+                "realized_path_horizon_days",
+                args.realized_path_horizon_days,
+            ),
+        )
+    )
+    realized_path_take_profit_pct = float(
+        target_config.get(
+            "realized_path_take_profit_pct",
+            config_data.get(
+                "realized_path_take_profit_pct",
+                args.realized_path_take_profit_pct,
+            ),
+        )
+    )
+    realized_path_stop_loss_pct = float(
+        target_config.get(
+            "realized_path_stop_loss_pct",
+            config_data.get(
+                "realized_path_stop_loss_pct",
+                args.realized_path_stop_loss_pct,
+            ),
+        )
+    )
     config = RankingConfig(
         top_k=args.top_k,
         target_temperature=float(config_data.get("target_temperature", args.target_temperature)),
@@ -1058,6 +1273,9 @@ def evaluate(args: argparse.Namespace) -> None:
         downside_penalty=downside_penalty,
         volatility_penalty=volatility_penalty,
         execution_entry_offset_pct=execution_entry_offset_pct,
+        realized_path_horizon_days=realized_path_horizon_days,
+        realized_path_take_profit_pct=realized_path_take_profit_pct,
+        realized_path_stop_loss_pct=realized_path_stop_loss_pct,
     )
     val_metrics = evaluate_groups(model, groups.get(args.val_split, []), config, device)
     test_groups = groups.get(args.test_split, [])
@@ -1078,6 +1296,9 @@ def evaluate(args: argparse.Namespace) -> None:
             "downside_penalty": downside_penalty,
             "volatility_penalty": volatility_penalty,
             "execution_entry_offset_pct": execution_entry_offset_pct,
+            "realized_path_horizon_days": realized_path_horizon_days,
+            "realized_path_take_profit_pct": realized_path_take_profit_pct,
+            "realized_path_stop_loss_pct": realized_path_stop_loss_pct,
         },
         "top_k": args.top_k,
         "checkpoint_early_stop_metric": config_data.get("early_stop_metric"),
@@ -1117,7 +1338,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Stage 1 label mode. future_return/relative_return rank raw 5-day returns; "
             "after_cost variants subtract round-trip cost; risk_adjusted variants also "
             "penalize max_dd20 and vol20; execution_return variants reward only "
-            "next-day fillable entries; execution_risk_adjusted combines both; "
+            "next-day fillable entries; realized_path variants simulate entry, "
+            "take-profit/stop-loss, and horizon close exits; "
+            "execution_risk_adjusted combines both; "
             "rank_* variants train on same-day "
             "centered percentile ranks for V5.6 robustness."
         ),
@@ -1169,6 +1392,33 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Entry limit offset for execution_return targets. 0.0 models "
             "close-limit entry; 0.01 models a +1%% marketable-style entry."
+        ),
+    )
+    parser.add_argument(
+        "--realized-path-horizon-days",
+        type=int,
+        default=DEFAULT_REALIZED_PATH_HORIZON_DAYS,
+        help=(
+            "Forward OHLC horizon for realized_path targets. The default 5 "
+            "matches the existing future_return horizon and rebalance cadence."
+        ),
+    )
+    parser.add_argument(
+        "--realized-path-take-profit-pct",
+        type=float,
+        default=DEFAULT_REALIZED_PATH_TAKE_PROFIT_PCT,
+        help=(
+            "Take-profit threshold for realized_path targets. 0 disables it; "
+            "0.02 models a 2%% take-profit."
+        ),
+    )
+    parser.add_argument(
+        "--realized-path-stop-loss-pct",
+        type=float,
+        default=DEFAULT_REALIZED_PATH_STOP_LOSS_PCT,
+        help=(
+            "Stop-loss threshold for realized_path targets. 0 disables it; "
+            "protective exits check stop-loss before take-profit."
         ),
     )
     parser.add_argument("--regression-weight", type=float, default=DEFAULT_REGRESSION_WEIGHT)
@@ -1227,6 +1477,12 @@ def main() -> None:
         raise ValueError("--volatility-penalty must be non-negative")
     if args.execution_entry_offset_pct < 0:
         raise ValueError("--execution-entry-offset-pct must be non-negative")
+    if args.realized_path_horizon_days <= 0:
+        raise ValueError("--realized-path-horizon-days must be positive")
+    if args.realized_path_take_profit_pct < 0:
+        raise ValueError("--realized-path-take-profit-pct must be non-negative")
+    if args.realized_path_stop_loss_pct < 0:
+        raise ValueError("--realized-path-stop-loss-pct must be non-negative")
 
     if args.evaluate:
         evaluate(args)

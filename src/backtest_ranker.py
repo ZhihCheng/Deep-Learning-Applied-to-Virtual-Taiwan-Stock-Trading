@@ -144,6 +144,24 @@ def build_ranker_prediction_frame(
             hyper.get("execution_entry_offset_pct", 0.0),
         )
     )
+    realized_path_horizon_days = int(
+        target_config.get(
+            "realized_path_horizon_days",
+            hyper.get("realized_path_horizon_days", 5),
+        )
+    )
+    realized_path_take_profit_pct = float(
+        target_config.get(
+            "realized_path_take_profit_pct",
+            hyper.get("realized_path_take_profit_pct", 0.02),
+        )
+    )
+    realized_path_stop_loss_pct = float(
+        target_config.get(
+            "realized_path_stop_loss_pct",
+            hyper.get("realized_path_stop_loss_pct", 0.0),
+        )
+    )
     feature_cols: list[str] = list(checkpoint.get("feature_cols", []))
     groups = load_grouped_data(
         processed_dir,
@@ -157,6 +175,9 @@ def build_ranker_prediction_frame(
         downside_penalty=downside_penalty,
         volatility_penalty=volatility_penalty,
         execution_entry_offset_pct=execution_entry_offset_pct,
+        realized_path_horizon_days=realized_path_horizon_days,
+        realized_path_take_profit_pct=realized_path_take_profit_pct,
+        realized_path_stop_loss_pct=realized_path_stop_loss_pct,
     )
     split_groups = groups.get(split, [])
     if not split_groups:
