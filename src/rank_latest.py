@@ -333,6 +333,14 @@ def latest_rank_rows(
                     "predicted_return_score": score,
                     "ret5": float(latest.get("ret5", float("nan"))),
                     "rel_ret5": float(latest.get("rel_ret5", float("nan"))),
+                    "ret20": float(latest.get("ret20", float("nan"))),
+                    "vol20": float(latest.get("vol20", float("nan"))),
+                    "vol_ma20": float(latest.get("vol_ma20", float("nan"))),
+                    "vol_ratio_pct": float(latest.get("vol_ratio_pct", float("nan"))),
+                    "market_breadth5": float(latest.get("market_breadth5", float("nan"))),
+                    "market_ret20": float(latest.get("market_ret20", float("nan"))),
+                    "zero_volume_flag": float(latest.get("zero_volume_flag", float("nan"))),
+                    "stale_close_flag": float(latest.get("stale_close_flag", float("nan"))),
                 }
             )
         except Exception as exc:

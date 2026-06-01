@@ -28,23 +28,23 @@ Phase 5：自動交易 — 模型推論 → 持倉差異計算 → 風控 → �
 
 用法（預設 dry-run，不送單）：
     conda run --no-capture-output -n stock python src/auto_trade.py \\
-        --model-path models/v5_stage1_ranker_1000_current.pt \\
+        --model-path models/v5_stage1_ranker_1000_v54_risk_10y_current.pt \\
         --top-k 5 --min-score 1.25 --max-stale-days 0 \\
-        --rebalance-budget 80000000
+        --rebalance-budget 100000000
 
 開盤前自動更新資料並 dry-run（推薦的每日使用方式）：
     conda run --no-capture-output -n stock python src/auto_trade.py \\
         --auto-refresh \\
-        --model-path models/v5_stage1_ranker_1000_current.pt \\
-        --top-k 5 --min-score 1.8 --max-stale-days 0 \\
-        --rebalance-budget 80000000
+        --model-path models/v5_stage1_ranker_1000_v54_risk_10y_current.pt \\
+        --top-k 5 --min-score 1.25 --max-stale-days 0 \\
+        --rebalance-budget 100000000
 
 確認後真正送單：
     conda run --no-capture-output -n stock python src/auto_trade.py \\
         --auto-refresh --execute \\
-        --model-path models/v5_stage1_ranker_1000_current.pt \\
-        --top-k 5 --min-score 1.8 --max-stale-days 0 \\
-        --rebalance-budget 80000000
+        --model-path models/v5_stage1_ranker_1000_v54_risk_10y_current.pt \\
+        --top-k 5 --min-score 1.25 --max-stale-days 0 \\
+        --rebalance-budget 100000000
 """
 
 from __future__ import annotations
@@ -76,12 +76,17 @@ from stock_api.core import (  # noqa: E402
     UserHolding,
 )
 
-RAW_DIR       = ROOT_DIR / "data" / "raw_yahoo_1000"
+RAW_DIR       = ROOT_DIR / "data" / "raw_yahoo_1000_10y"
 REPORT_DIR    = ROOT_DIR / "reports"
 LOG_DIR       = REPORT_DIR
 DEFAULT_PRICE_MODEL_PATH = ROOT_DIR / "models" / "v5_price_range.pt"
+DEFAULT_STAGE1_MODEL_PATH = ROOT_DIR / "models" / "v5_stage1_ranker_1000_v54_risk_10y_current.pt"
+DEFAULT_PROCESSED_DIR = ROOT_DIR / "data" / "processed_yahoo_v54_1000_10y"
+DEFAULT_PRICE_PROCESSED_DIR = ROOT_DIR / "data" / "processed_yahoo_v4_1000_10y"
 DEFAULT_STOCK_FILE       = ROOT_DIR / "Taiwan_Stock_Universe_1000.md"
-DEFAULT_DATA_START_DATE  = "2024-11-01"
+DEFAULT_DATA_START_DATE  = "2016-01-01"
+DEFAULT_REBALANCE_BUDGET = 100_000_000
+EXECUTE_PROFILES = ("baseline", "conservative")
 TAIPEI_TZ                = ZoneInfo("Asia/Taipei")
 
 # 台股交易時段定義（台北時間）
@@ -186,13 +191,13 @@ def refresh_features(
     raw_dir: Path,
     processed_dir: Path,
 ) -> None:
-    """重新計算 19 特徵並更新 processed_yahoo_v4_1000。
+    """重新計算 V4/V5.4 特徵並更新 processed parquet 目錄。
 
     直接呼叫 feature_engineer_v4 的核心邏輯，不透過 subprocess。
     """
     from feature_engineer_v4 import engineer_all  # noqa: E402
 
-    log.info("[AutoRefresh] 重算 19 特徵 raw=%s → processed=%s", raw_dir, processed_dir)
+    log.info("[AutoRefresh] 重算 V4/V5.4 特徵 raw=%s → processed=%s", raw_dir, processed_dir)
     engineer_all(raw_dir=raw_dir, processed_dir=processed_dir)
     log.info("[AutoRefresh] 特徵重算完成")
 
@@ -385,8 +390,17 @@ def get_v5_price_predictions(
         resolved_processed_dir = (
             Path(ckpt_pdir)
             if ckpt_pdir
-            else ROOT_DIR / "data" / "processed_yahoo_v4_1000"
+            else DEFAULT_PRICE_PROCESSED_DIR
         )
+    if not resolved_processed_dir.is_absolute():
+        resolved_processed_dir = ROOT_DIR / resolved_processed_dir
+    if not resolved_processed_dir.exists() and DEFAULT_PRICE_PROCESSED_DIR.exists():
+        log.warning(
+            "Stage 2 checkpoint processed_dir 不存在：%s；改用 10y baseline：%s",
+            resolved_processed_dir,
+            DEFAULT_PRICE_PROCESSED_DIR,
+        )
+        resolved_processed_dir = DEFAULT_PRICE_PROCESSED_DIR
 
     rows, issues, _ = latest_price_range_rows(
         raw_dir=raw_dir,
@@ -450,6 +464,7 @@ def prediction_price_reference(
 def get_top_k_candidates(
     model_path: Path,
     top_k: int,
+    candidate_pool_size: int | None,
     min_score: float | None,
     max_stale_days: int | None,
     raw_dir: Path,
@@ -467,7 +482,9 @@ def get_top_k_candidates(
     _processed_dir = processed_dir
     if _processed_dir is None:
         ckpt_pdir = checkpoint.get("processed_dir")
-        _processed_dir = Path(ckpt_pdir) if ckpt_pdir else ROOT_DIR / "data" / "processed_yahoo"
+        _processed_dir = Path(ckpt_pdir) if ckpt_pdir else DEFAULT_PROCESSED_DIR
+    if not _processed_dir.is_absolute():
+        _processed_dir = ROOT_DIR / _processed_dir
 
     rows, issues, _ = latest_rank_rows(raw_dir, _processed_dir, model_path)
 
@@ -482,19 +499,169 @@ def get_top_k_candidates(
             pd.Timestamp(latest_date_max) - pd.Timedelta(days=max_stale_days)
         ).date().isoformat()
 
+    pool_size = max(top_k, candidate_pool_size or top_k)
     candidates = []
     for row in rows:
         passes_score = (min_score is None or row["predicted_return_score"] >= min_score)
         passes_fresh = (min_allowed_date is None or row["latest_date"] >= min_allowed_date)
         if passes_score and passes_fresh:
             candidates.append(row)
-        if len(candidates) >= top_k:
+        if len(candidates) >= pool_size:
             break
 
-    log.info(f"Top-K 候選：{len(candidates)} 檔（門檻 min_score={min_score}, max_stale_days={max_stale_days}）")
+    log.info(
+        "候選池：%d 檔（top_k=%d, candidate_pool_size=%s, min_score=%s, max_stale_days=%s）",
+        len(candidates),
+        top_k,
+        candidate_pool_size,
+        min_score,
+        max_stale_days,
+    )
     for c in candidates:
         log.info(f"  Rank {c['rank']:3d}  {c['stock_code']}  score={c['predicted_return_score']:.4f}  date={c['latest_date']}")
     return candidates
+
+
+def _finite_candidate_float(candidate: dict[str, Any], key: str) -> float | None:
+    """Return a finite float from a candidate row, or None when missing."""
+
+    value = candidate.get(key)
+    try:
+        value_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value_float):
+        return None
+    return value_float
+
+
+def candidate_trade_gate_reasons(
+    candidate: dict[str, Any],
+    *,
+    min_vol_ma20: float,
+    min_volume_percentile: float,
+    max_entry_vol20: float | None,
+) -> list[str]:
+    """Return live candidate rejection reasons using V5.5-compatible gates."""
+
+    reasons: list[str] = []
+    if min_vol_ma20 > 0:
+        vol_ma20 = _finite_candidate_float(candidate, "vol_ma20")
+        if vol_ma20 is None or vol_ma20 < min_vol_ma20:
+            reasons.append("low_vol_ma20")
+
+    if min_volume_percentile > 0:
+        volume_percentile = _finite_candidate_float(candidate, "vol_ratio_pct")
+        if volume_percentile is None or volume_percentile < min_volume_percentile:
+            reasons.append("low_volume_percentile")
+
+    if max_entry_vol20 is not None:
+        vol20 = _finite_candidate_float(candidate, "vol20")
+        if vol20 is None or vol20 > max_entry_vol20:
+            reasons.append("high_entry_vol20")
+
+    return reasons
+
+
+def filter_trade_gate_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    min_vol_ma20: float,
+    min_volume_percentile: float,
+    max_entry_vol20: float | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Filter already-selected Top-K candidates with optional live trade gates."""
+
+    gate_active = (
+        min_vol_ma20 > 0
+        or min_volume_percentile > 0
+        or max_entry_vol20 is not None
+    )
+    summary: dict[str, Any] = {
+        "active": gate_active,
+        "input_count": len(candidates),
+        "passed_count": len(candidates),
+        "rejected_count": 0,
+        "reason_counts": {},
+    }
+    if not gate_active:
+        return candidates, summary
+
+    passed: list[dict[str, Any]] = []
+    reason_counts: dict[str, int] = {}
+    for candidate in candidates:
+        reasons = candidate_trade_gate_reasons(
+            candidate,
+            min_vol_ma20=min_vol_ma20,
+            min_volume_percentile=min_volume_percentile,
+            max_entry_vol20=max_entry_vol20,
+        )
+        candidate["trade_gate_reasons"] = reasons
+        if not reasons:
+            passed.append(candidate)
+            continue
+        for reason in reasons:
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        log.info(
+            "Trade gate rejected %s: %s",
+            candidate.get("stock_code"),
+            ",".join(reasons),
+        )
+
+    summary.update(
+        {
+            "passed_count": len(passed),
+            "rejected_count": len(candidates) - len(passed),
+            "reason_counts": reason_counts,
+        }
+    )
+    log.info(
+        "Trade gate: %d passed / %d rejected (%s)",
+        summary["passed_count"],
+        summary["rejected_count"],
+        reason_counts,
+    )
+    return passed, summary
+
+
+def apply_execute_profile(args: argparse.Namespace) -> None:
+    """Apply named live-trading profile defaults without changing baseline mode."""
+
+    if args.execute_profile != "conservative":
+        return
+
+    if args.min_score == 1.25:
+        args.min_score = 0.8
+    if args.candidate_pool_size is None:
+        args.candidate_pool_size = 10
+    if args.hold_pool_size is None:
+        args.hold_pool_size = max(args.top_k, args.candidate_pool_size or args.top_k)
+    if args.min_volume_percentile == 0.0:
+        args.min_volume_percentile = 0.3
+    if args.max_entry_vol20 is None:
+        args.max_entry_vol20 = 0.04
+    if args.max_rebalance_sells is None:
+        args.max_rebalance_sells = 1
+    if args.max_rebalance_buys is None:
+        args.max_rebalance_buys = 1
+    if args.max_total_positions is None:
+        args.max_total_positions = args.top_k
+    if args.max_position_value == 20_000_000:
+        args.max_position_value = 15_000_000
+
+
+def _holding_notional_value(holding: UserHolding) -> float:
+    """Estimate current holding size from average cost for stable sell ordering."""
+
+    if holding.average_price is None:
+        return 0.0
+    try:
+        average_price = float(holding.average_price)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(average_price):
+        return 0.0
+    return average_price * holding.shares * LOT_SIZE
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -509,53 +676,87 @@ def plan_trades(
     max_position_value: float,
     use_intraday: bool,
     price_predictions: dict[str, dict[str, Any]] | None = None,
+    keep_candidates: list[dict[str, Any]] | None = None,
+    max_sell_orders: int | None = None,
+    max_buy_orders: int | None = None,
+    max_total_positions: int | None = None,
 ) -> dict[str, Any]:
     """計算需要賣出與買入的股票清單，回傳交易計畫。"""
 
     target_codes  = {c["stock_code"] for c in candidates}
+    keep_codes = {c["stock_code"] for c in (keep_candidates or candidates)}
     holding_codes = {h.stock_code: h for h in holdings}
 
-    # ── 賣出計畫：持有但不在 Top-K 的股票 ────────────────────────────
+    # ── 賣出計畫：持有但不在 keep pool 的股票 ───────────────────────
     sell_plan: list[dict[str, Any]] = []
-    for code, holding in holding_codes.items():
-        if code not in target_codes:
-            price_ref = prediction_price_reference(code, "SELL", price_predictions)
-            if price_ref is None:
-                ohlc = get_latest_ohlc(code, use_intraday)
-                if ohlc["high"] is None:
-                    log.warning(f"  {code} 無法取得 high，跳過賣單")
-                    continue
-                order_price = ceil_price(ohlc["high"])
-                price_ref = {
-                    "order_price": order_price,
-                    "ohlc_source": ohlc["source"],
-                    "price_reference": {
-                        "stage": "yahoo_ohlc_fallback",
-                        "high": ohlc["high"],
-                        "low": ohlc["low"],
-                        "close": ohlc["close"],
-                    },
-                }
-            else:
-                order_price = float(price_ref["order_price"])
-            shares      = holding.shares * LOT_SIZE
-            proceeds    = estimate_sell_proceeds(order_price, shares)
-            sell_plan.append({
-                "action":       "SELL",
-                "stock_code":   code,
-                "shares_lots":  holding.shares,
-                "shares":       shares,
-                "order_price":  order_price,
-                "estimated_proceeds": proceeds,
-                "ohlc_source":  price_ref["ohlc_source"],
-                "price_reference": price_ref["price_reference"],
-                "reason":       "不在 Top-K，出清持倉",
-            })
+    deferred_sell_plan: list[dict[str, Any]] = []
+    sell_candidates = [
+        holding
+        for code, holding in holding_codes.items()
+        if code not in keep_codes
+    ]
+    sell_candidates.sort(key=_holding_notional_value, reverse=True)
+    if max_sell_orders is not None:
+        active_sell_candidates = sell_candidates[:max_sell_orders]
+        deferred_sell_candidates = sell_candidates[max_sell_orders:]
+    else:
+        active_sell_candidates = sell_candidates
+        deferred_sell_candidates = []
+
+    for holding in deferred_sell_candidates:
+        deferred_sell_plan.append({
+            "action": "SELL",
+            "stock_code": holding.stock_code,
+            "shares_lots": holding.shares,
+            "shares": holding.shares * LOT_SIZE,
+            "reason": "低換手限制，本輪延後賣出",
+        })
+
+    for holding in active_sell_candidates:
+        code = holding.stock_code
+        price_ref = prediction_price_reference(code, "SELL", price_predictions)
+        if price_ref is None:
+            ohlc = get_latest_ohlc(code, use_intraday)
+            if ohlc["high"] is None:
+                log.warning(f"  {code} 無法取得 high，跳過賣單")
+                continue
+            order_price = ceil_price(ohlc["high"])
+            price_ref = {
+                "order_price": order_price,
+                "ohlc_source": ohlc["source"],
+                "price_reference": {
+                    "stage": "yahoo_ohlc_fallback",
+                    "high": ohlc["high"],
+                    "low": ohlc["low"],
+                    "close": ohlc["close"],
+                },
+            }
+        else:
+            order_price = float(price_ref["order_price"])
+        shares      = holding.shares * LOT_SIZE
+        proceeds    = estimate_sell_proceeds(order_price, shares)
+        sell_plan.append({
+            "action":       "SELL",
+            "stock_code":   code,
+            "shares_lots":  holding.shares,
+            "shares":       shares,
+            "order_price":  order_price,
+            "estimated_proceeds": proceeds,
+            "ohlc_source":  price_ref["ohlc_source"],
+            "price_reference": price_ref["price_reference"],
+            "reason":       "不在 keep pool，低換手出清持倉",
+        })
 
     estimated_sell_proceeds = sum(p["estimated_proceeds"] for p in sell_plan)
 
     # ── 買入計畫：Top-K 中尚未持有的股票 ─────────────────────────────
     new_targets = [c for c in candidates if c["stock_code"] not in holding_codes]
+    if max_total_positions is not None:
+        positions_after_sells = max(0, len(holdings) - len(sell_plan))
+        open_slots = max(0, max_total_positions - positions_after_sells)
+        new_targets = new_targets[:open_slots]
+    if max_buy_orders is not None:
+        new_targets = new_targets[:max_buy_orders]
     n_new       = len(new_targets)
 
     budget_for_buy = min(
@@ -614,9 +815,17 @@ def plan_trades(
 
     return {
         "sell_plan":  sell_plan,
+        "deferred_sell_plan": deferred_sell_plan,
         "buy_plan":   buy_plan,
         "budget_for_buy": budget_for_buy,
         "estimated_sell_proceeds": estimated_sell_proceeds,
+        "target_codes": sorted(target_codes),
+        "keep_codes": sorted(keep_codes),
+        "low_turnover_config": {
+            "max_sell_orders": max_sell_orders,
+            "max_buy_orders": max_buy_orders,
+            "max_total_positions": max_total_positions,
+        },
     }
 
 
@@ -710,7 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ── 模型與資料路徑 ────────────────────────────────────────────────
     parser.add_argument(
         "--model-path", type=Path,
-        default=ROOT_DIR / "models" / "v5_stage1_ranker_1000_current.pt",
+        default=DEFAULT_STAGE1_MODEL_PATH,
         help="Ranker checkpoint 路徑",
     )
     parser.add_argument("--raw-dir", type=Path, default=RAW_DIR)
@@ -720,8 +929,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--top-k", type=int, default=5, help="Top-K 選股數")
     parser.add_argument(
+        "--candidate-pool-size",
+        type=int,
+        default=None,
+        help="Optional pre-gate candidate pool size; defaults to --top-k.",
+    )
+    parser.add_argument(
+        "--hold-pool-size",
+        type=int,
+        default=None,
+        help="Optional post-gate keep pool for existing holdings; defaults to --top-k.",
+    )
+    parser.add_argument(
         "--min-score", type=float, default=1.25,
         help="最低 ranker score 門檻（0 = 不過濾）",
+    )
+    parser.add_argument(
+        "--min-vol-ma20",
+        type=float,
+        default=0.0,
+        help="Optional live trade gate: require latest vol_ma20 to be at least this value.",
+    )
+    parser.add_argument(
+        "--min-volume-percentile",
+        type=float,
+        default=0.0,
+        help="Optional live trade gate: require latest vol_ratio_pct percentile in [0, 1].",
+    )
+    parser.add_argument(
+        "--max-entry-vol20",
+        type=float,
+        default=None,
+        help="Optional live trade gate: reject candidates with latest vol20 above this value.",
     )
     parser.add_argument(
         "--max-stale-days", type=int, default=0,
@@ -732,12 +971,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="候選股數量不足此值時不交易（訊號不足保護）",
     )
     parser.add_argument(
-        "--rebalance-budget", type=float, default=80_000_000,
+        "--rebalance-budget", type=float, default=DEFAULT_REBALANCE_BUDGET,
         help="本次再平衡總預算（含現有持倉賣出後可用資金上限）",
     )
     parser.add_argument(
         "--max-position-value", type=float, default=20_000_000,
         help="單檔最大持倉市值（元）",
+    )
+    parser.add_argument(
+        "--max-rebalance-sells",
+        type=int,
+        default=None,
+        help="Low-turnover guard: maximum SELL orders in one rebalance.",
+    )
+    parser.add_argument(
+        "--max-rebalance-buys",
+        type=int,
+        default=None,
+        help="Low-turnover guard: maximum BUY orders in one rebalance.",
+    )
+    parser.add_argument(
+        "--max-total-positions",
+        type=int,
+        default=None,
+        help="Low-turnover guard: do not plan new BUYs when positions would exceed this count.",
+    )
+    parser.add_argument(
+        "--execute-profile",
+        choices=EXECUTE_PROFILES,
+        default="baseline",
+        help="Named dry-run/execute profile; conservative enables low-turnover guards.",
     )
     parser.add_argument(
         "--intraday", action="store_true",
@@ -761,8 +1024,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--price-processed-dir",
         type=Path,
-        default=None,
-        help="V5 Stage 2 processed parquet 目錄；None 時從 price checkpoint 讀取",
+        default=DEFAULT_PRICE_PROCESSED_DIR,
+        help="V5 Stage 2 processed parquet 目錄",
     )
     parser.add_argument(
         "--execute", action="store_true",
@@ -784,6 +1047,28 @@ def main() -> None:
 
     load_dotenv(ROOT_DIR / ".env")
     args = build_parser().parse_args()
+    apply_execute_profile(args)
+
+    if args.top_k <= 0:
+        raise ValueError("--top-k must be greater than 0")
+    if args.candidate_pool_size is not None and args.candidate_pool_size <= 0:
+        raise ValueError("--candidate-pool-size must be greater than 0")
+    if args.hold_pool_size is not None and args.hold_pool_size <= 0:
+        raise ValueError("--hold-pool-size must be greater than 0")
+    if args.min_candidates <= 0:
+        raise ValueError("--min-candidates must be greater than 0")
+    if args.min_vol_ma20 < 0:
+        raise ValueError("--min-vol-ma20 must be non-negative")
+    if not 0 <= args.min_volume_percentile <= 1:
+        raise ValueError("--min-volume-percentile must be between 0 and 1")
+    if args.max_entry_vol20 is not None and args.max_entry_vol20 <= 0:
+        raise ValueError("--max-entry-vol20 must be greater than 0")
+    if args.max_rebalance_sells is not None and args.max_rebalance_sells < 0:
+        raise ValueError("--max-rebalance-sells must be non-negative")
+    if args.max_rebalance_buys is not None and args.max_rebalance_buys < 0:
+        raise ValueError("--max-rebalance-buys must be non-negative")
+    if args.max_total_positions is not None and args.max_total_positions <= 0:
+        raise ValueError("--max-total-positions must be greater than 0")
 
     # ── 讀取帳號密碼 ─────────────────────────────────────────────────
     account  = os.environ.get("STOCK_API_ACCOUNT", "")
@@ -796,10 +1081,34 @@ def main() -> None:
     mode_str = "DRY-RUN（不送單）" if dry_run else "EXECUTE（真實送單！）"
     log.info("=" * 60)
     log.info("Phase 5 自動交易開始  模式：%s", mode_str)
+    log.info("execute_profile=%s", args.execute_profile)
     log.info("模型：%s", args.model_path)
-    log.info("Top-K=%d  min_score=%.2f  max_stale_days=%s  budget=%.0f",
-             args.top_k, args.min_score if args.min_score else 0,
+    log.info("Top-K=%d  candidate_pool_size=%s  hold_pool_size=%s  min_score=%.2f  max_stale_days=%s  budget=%.0f",
+             args.top_k, args.candidate_pool_size, args.hold_pool_size,
+             args.min_score if args.min_score else 0,
              args.max_stale_days, args.rebalance_budget)
+    if (
+        args.max_rebalance_sells is not None
+        or args.max_rebalance_buys is not None
+        or args.max_total_positions is not None
+    ):
+        log.info(
+            "Low-turnover guards: max_sells=%s  max_buys=%s  max_total_positions=%s",
+            args.max_rebalance_sells,
+            args.max_rebalance_buys,
+            args.max_total_positions,
+        )
+    if (
+        args.min_vol_ma20 > 0
+        or args.min_volume_percentile > 0
+        or args.max_entry_vol20 is not None
+    ):
+        log.info(
+            "Trade gate: min_vol_ma20=%.4f  min_volume_percentile=%.2f  max_entry_vol20=%s",
+            args.min_vol_ma20,
+            args.min_volume_percentile,
+            args.max_entry_vol20,
+        )
     if args.price_model_path:
         log.info("V5 Stage 2 價格模型：%s", args.price_model_path)
     log.info("=" * 60)
@@ -809,7 +1118,7 @@ def main() -> None:
         # 解析 processed_dir：CLI 指定 > checkpoint 預設路徑
         refresh_processed_dir = args.processed_dir
         if refresh_processed_dir is None:
-            refresh_processed_dir = ROOT_DIR / "data" / "processed_yahoo_v4_1000"
+            refresh_processed_dir = DEFAULT_PROCESSED_DIR
         cutoff = auto_refresh_data(
             raw_dir=args.raw_dir,
             processed_dir=refresh_processed_dir,
@@ -821,14 +1130,31 @@ def main() -> None:
         log.info("=" * 60)
 
     # ── 1. Top-K 推論 ─────────────────────────────────────────────────
-    candidates = get_top_k_candidates(
+    effective_candidate_pool_size = max(
+        args.top_k,
+        args.candidate_pool_size or args.top_k,
+        args.hold_pool_size or args.top_k,
+    )
+    raw_candidates = get_top_k_candidates(
         model_path       = args.model_path,
         top_k            = args.top_k,
+        candidate_pool_size = effective_candidate_pool_size,
         min_score        = args.min_score,
         max_stale_days   = args.max_stale_days,
         raw_dir          = args.raw_dir,
         processed_dir    = args.processed_dir,
     )
+    gated_candidates, candidate_gate_summary = filter_trade_gate_candidates(
+        raw_candidates,
+        min_vol_ma20=args.min_vol_ma20,
+        min_volume_percentile=args.min_volume_percentile,
+        max_entry_vol20=args.max_entry_vol20,
+    )
+    candidates = gated_candidates[: args.top_k]
+    keep_pool_size = max(args.top_k, args.hold_pool_size or args.top_k)
+    keep_candidates = gated_candidates[:keep_pool_size]
+    candidate_gate_summary["selected_count"] = len(candidates)
+    candidate_gate_summary["keep_pool_count"] = len(keep_candidates)
 
     if len(candidates) < args.min_candidates:
         log.warning(
@@ -860,10 +1186,11 @@ def main() -> None:
     price_predictions: dict[str, dict[str, Any]] = {}
     if args.price_model_path is not None:
         target_codes = {str(c["stock_code"]) for c in candidates}
+        keep_codes = {str(c["stock_code"]) for c in keep_candidates}
         sell_candidate_codes = {
             h.stock_code
             for h in holdings
-            if h.stock_code not in target_codes
+            if h.stock_code not in keep_codes
         }
         price_codes = target_codes | sell_candidate_codes
         price_predictions = get_v5_price_predictions(
@@ -889,10 +1216,18 @@ def main() -> None:
         max_position_value = args.max_position_value,
         use_intraday       = args.intraday,
         price_predictions  = price_predictions,
+        keep_candidates    = keep_candidates,
+        max_sell_orders    = args.max_rebalance_sells,
+        max_buy_orders     = args.max_rebalance_buys,
+        max_total_positions = args.max_total_positions,
     )
 
-    log.info("賣出計畫：%d 筆  買入計畫：%d 筆",
-             len(trade_plan["sell_plan"]), len(trade_plan["buy_plan"]))
+    log.info(
+        "賣出計畫：%d 筆  延後賣出：%d 筆  買入計畫：%d 筆",
+        len(trade_plan["sell_plan"]),
+        len(trade_plan.get("deferred_sell_plan", [])),
+        len(trade_plan["buy_plan"]),
+    )
 
     if not trade_plan["sell_plan"] and not trade_plan["buy_plan"]:
         log.info("無需調整持倉，結束。")
@@ -941,17 +1276,34 @@ def main() -> None:
         "timestamp":      ts,
         "dry_run":        dry_run,
         "model_path":     str(args.model_path),
+        "execute_profile": args.execute_profile,
         "top_k":          args.top_k,
+        "candidate_pool_size": args.candidate_pool_size,
+        "effective_candidate_pool_size": effective_candidate_pool_size,
+        "hold_pool_size": args.hold_pool_size,
         "min_score":      args.min_score,
         "max_stale_days": args.max_stale_days,
+        "trade_gate_config": {
+            "min_vol_ma20": args.min_vol_ma20,
+            "min_volume_percentile": args.min_volume_percentile,
+            "max_entry_vol20": args.max_entry_vol20,
+        },
+        "candidate_gate_summary": candidate_gate_summary,
         "rebalance_budget": args.rebalance_budget,
         "max_position_value": args.max_position_value,
+        "low_turnover_config": {
+            "max_rebalance_sells": args.max_rebalance_sells,
+            "max_rebalance_buys": args.max_rebalance_buys,
+            "max_total_positions": args.max_total_positions,
+        },
         "price_model_path": str(args.price_model_path) if args.price_model_path else None,
         "price_raw_dir": str(args.price_raw_dir or args.raw_dir) if args.price_model_path else None,
         "price_processed_dir": str(args.price_processed_dir) if args.price_processed_dir else None,
         "available_balance": available_balance,
         "total_assets":   total_assets,
+        "raw_candidates": raw_candidates,
         "candidates":     candidates,
+        "keep_candidates": keep_candidates,
         "holdings_before": [holding_to_log_row(h) for h in holdings],
         "price_predictions": price_predictions,
         "trade_plan":     trade_plan,

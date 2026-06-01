@@ -26,10 +26,12 @@ from backtest_v5_two_stage import (  # noqa: E402
     DEFAULT_PROCESSED_DIR,
     DEFAULT_RANKER_MODEL,
     ENTRY_PRICE_MODES,
+    EXECUTE_PROFILES,
     EXIT_PRICE_MODES,
     PRICE_PROCESSED_DIR,
     REPORT_DIR,
     V5BacktestConfig,
+    apply_execute_profile,
     build_price_prediction_frame,
     merge_stage_predictions,
     run_v5_backtest,
@@ -37,6 +39,41 @@ from backtest_v5_two_stage import (  # noqa: E402
 
 
 DEFAULT_OUTPUT_PREFIX = "v5_walk_forward_test_w20_s20"
+
+
+def load_or_build_signal_frame(args: argparse.Namespace) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Load a merged signal CSV or build one from the V5 checkpoints."""
+
+    if args.signals_csv is not None:
+        signal_df = pd.read_csv(args.signals_csv, low_memory=False)
+        rank_checkpoint: dict[str, Any] = {}
+        price_checkpoint: dict[str, Any] = {}
+    else:
+        rank_df, rank_checkpoint = build_ranker_prediction_frame(
+            args.ranker_model_path,
+            args.processed_dir,
+            args.split,
+        )
+        price_df, price_checkpoint = build_price_prediction_frame(
+            args.price_model_path,
+            args.price_processed_dir,
+            args.split,
+            args.batch_size,
+            args.target_clip,
+            args.limit_stocks,
+            calibration_split=args.stage2_calibration_split,
+            manual_low_bias_pct=args.stage2_low_bias_pct,
+            manual_high_bias_pct=args.stage2_high_bias_pct,
+            calibration_strength=args.stage2_calibration_strength,
+        )
+        signal_df = merge_stage_predictions(rank_df, price_df)
+
+    for col in ("date", "next_date"):
+        if col in signal_df.columns:
+            signal_df[col] = pd.to_datetime(signal_df[col])
+    if "stock_code" in signal_df.columns:
+        signal_df["stock_code"] = signal_df["stock_code"].astype(str)
+    return signal_df.sort_values(["date", "rank"]).reset_index(drop=True), rank_checkpoint, price_checkpoint
 
 
 def iter_date_windows(
@@ -193,26 +230,7 @@ def aggregate_windows(window_df: pd.DataFrame) -> dict[str, Any]:
 def run_walk_forward(args: argparse.Namespace) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Build V5 historical signals and run windowed backtests."""
 
-    rank_df, rank_checkpoint = build_ranker_prediction_frame(
-        args.ranker_model_path,
-        args.processed_dir,
-        args.split,
-    )
-    price_df, price_checkpoint = build_price_prediction_frame(
-        args.price_model_path,
-        args.price_processed_dir,
-        args.split,
-        args.batch_size,
-        args.target_clip,
-        args.limit_stocks,
-        calibration_split=args.stage2_calibration_split,
-        manual_low_bias_pct=args.stage2_low_bias_pct,
-        manual_high_bias_pct=args.stage2_high_bias_pct,
-        calibration_strength=args.stage2_calibration_strength,
-    )
-    signal_df = merge_stage_predictions(rank_df, price_df)
-    signal_df["date"] = pd.to_datetime(signal_df["date"])
-    signal_df = signal_df.sort_values(["date", "rank"]).reset_index(drop=True)
+    signal_df, rank_checkpoint, price_checkpoint = load_or_build_signal_frame(args)
 
     unique_dates = [pd.Timestamp(value) for value in signal_df["date"].drop_duplicates()]
     windows = iter_date_windows(
@@ -233,9 +251,12 @@ def run_walk_forward(args: argparse.Namespace) -> tuple[pd.DataFrame, dict[str, 
             split=args.split,
             initial_cash=args.initial_cash,
             top_k=args.top_k,
-            candidate_pool_size=None,
+            candidate_pool_size=args.candidate_pool_size,
+            hold_pool_size=args.hold_pool_size,
             max_positions=args.max_positions,
             rebalance_every=args.rebalance_every,
+            max_rebalance_sells=args.max_rebalance_sells,
+            max_rebalance_buys=args.max_rebalance_buys,
             max_position_pct=args.max_position_pct,
             min_score=args.min_score,
             buy_limit_offset_pct=args.buy_limit_offset_pct,
@@ -256,6 +277,7 @@ def run_walk_forward(args: argparse.Namespace) -> tuple[pd.DataFrame, dict[str, 
             min_market_ret20=args.min_market_ret20,
             exclude_zero_volume=args.exclude_zero_volume,
             exclude_stale_close=args.exclude_stale_close,
+            execute_profile=args.execute_profile,
         )
         _, _, _, summary = run_v5_backtest(window_signal, config)
         rows.append(
@@ -290,6 +312,7 @@ def run_walk_forward(args: argparse.Namespace) -> tuple[pd.DataFrame, dict[str, 
             "ranker": str(args.processed_dir),
             "price_range": str(args.price_processed_dir),
         },
+        "source_signals_csv": None if args.signals_csv is None else str(args.signals_csv),
         "window_config": {
             "window_size": args.window_size,
             "step_size": args.step_size,
@@ -297,9 +320,14 @@ def run_walk_forward(args: argparse.Namespace) -> tuple[pd.DataFrame, dict[str, 
         },
         "strategy_config": {
             "initial_cash": args.initial_cash,
+            "execute_profile": args.execute_profile,
             "top_k": args.top_k,
+            "candidate_pool_size": args.candidate_pool_size,
+            "hold_pool_size": args.hold_pool_size,
             "max_positions": args.max_positions,
             "rebalance_every": args.rebalance_every,
+            "max_rebalance_sells": args.max_rebalance_sells,
+            "max_rebalance_buys": args.max_rebalance_buys,
             "max_position_pct": args.max_position_pct,
             "min_score": args.min_score,
             "buy_limit_offset_pct": args.buy_limit_offset_pct,
@@ -360,14 +388,40 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--price-model-path", type=Path, default=DEFAULT_PRICE_MODEL)
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR)
     parser.add_argument("--price-processed-dir", type=Path, default=PRICE_PROCESSED_DIR)
+    parser.add_argument(
+        "--signals-csv",
+        type=Path,
+        default=None,
+        help="Use an existing merged V5 signals CSV instead of running model inference.",
+    )
     parser.add_argument("--split", choices=["train", "val", "test"], default="test")
     parser.add_argument("--window-size", type=int, default=20)
     parser.add_argument("--step-size", type=int, default=20)
     parser.add_argument("--min-window-size", type=int, default=5)
     parser.add_argument("--initial-cash", type=float, default=10_000_000)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument(
+        "--candidate-pool-size",
+        type=int,
+        default=None,
+        help="Optional pre-gate candidate pool size; defaults to --top-k.",
+    )
+    parser.add_argument(
+        "--hold-pool-size",
+        type=int,
+        default=None,
+        help="Optional post-gate keep pool for existing positions; defaults to --top-k.",
+    )
     parser.add_argument("--max-positions", type=int, default=5)
     parser.add_argument("--rebalance-every", type=int, default=5)
+    parser.add_argument("--max-rebalance-sells", type=int, default=None)
+    parser.add_argument("--max-rebalance-buys", type=int, default=None)
+    parser.add_argument(
+        "--execute-profile",
+        choices=EXECUTE_PROFILES,
+        default="baseline",
+        help="Named validation profile; conservative enables low-turnover guards.",
+    )
     parser.add_argument("--max-position-pct", type=float, default=0.20)
     parser.add_argument("--min-score", type=float, default=1.8)
     parser.add_argument("--buy-limit-offset-pct", type=float, default=0.0)
@@ -424,14 +478,23 @@ def main() -> None:
     """CLI entrypoint."""
 
     args = build_parser().parse_args()
+    apply_execute_profile(args)
     if args.initial_cash <= 0:
         raise ValueError("--initial-cash must be greater than 0")
     if args.top_k <= 0:
         raise ValueError("--top-k must be greater than 0")
+    if args.candidate_pool_size is not None and args.candidate_pool_size <= 0:
+        raise ValueError("--candidate-pool-size must be greater than 0")
+    if args.hold_pool_size is not None and args.hold_pool_size <= 0:
+        raise ValueError("--hold-pool-size must be greater than 0")
     if args.max_positions <= 0:
         raise ValueError("--max-positions must be greater than 0")
     if args.rebalance_every <= 0:
         raise ValueError("--rebalance-every must be greater than 0")
+    if args.max_rebalance_sells is not None and args.max_rebalance_sells < 0:
+        raise ValueError("--max-rebalance-sells must be non-negative")
+    if args.max_rebalance_buys is not None and args.max_rebalance_buys < 0:
+        raise ValueError("--max-rebalance-buys must be non-negative")
     if not 0 < args.max_position_pct <= 1:
         raise ValueError("--max-position-pct must be between 0 and 1")
     if args.batch_size <= 0:

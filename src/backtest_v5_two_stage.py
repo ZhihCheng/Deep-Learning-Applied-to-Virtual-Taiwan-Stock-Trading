@@ -52,6 +52,7 @@ DEFAULT_PROCESSED_DIR = ROOT_DIR / "data" / "processed_yahoo_v4_1000"
 DEFAULT_OUTPUT_PREFIX = "backtest_v5_two_stage_test_current_min18"
 ENTRY_PRICE_MODES = ("predicted_low", "close_limit", "hybrid")
 EXIT_PRICE_MODES = ("predicted_high", "close_limit", "market_on_exit")
+EXECUTE_PROFILES = ("baseline", "conservative")
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,10 @@ class V5BacktestConfig:
     stop_loss_pct: float | None = None
     take_profit_pct: float | None = None
     max_holding_days: int | None = None
+    hold_pool_size: int | None = None
+    max_rebalance_sells: int | None = None
+    max_rebalance_buys: int | None = None
+    execute_profile: str = "baseline"
 
 
 @dataclass
@@ -108,6 +113,30 @@ class V5Position:
     entry_day_index: int
     entry_rank: int
     entry_score: float
+
+
+def apply_execute_profile(args: argparse.Namespace) -> None:
+    """Apply conservative execute-oriented defaults for comparable backtests."""
+
+    if args.execute_profile != "conservative":
+        return
+
+    if args.min_score == 1.8:
+        args.min_score = 0.8
+    if args.candidate_pool_size is None:
+        args.candidate_pool_size = 10
+    if args.hold_pool_size is None:
+        args.hold_pool_size = max(args.top_k, args.candidate_pool_size or args.top_k)
+    if args.min_volume_percentile == 0.0:
+        args.min_volume_percentile = 0.3
+    if args.max_entry_vol20 is None:
+        args.max_entry_vol20 = 0.04
+    if args.max_rebalance_sells is None:
+        args.max_rebalance_sells = 1
+    if args.max_rebalance_buys is None:
+        args.max_rebalance_buys = 1
+    if args.max_position_pct == 0.20:
+        args.max_position_pct = 0.15
 
 
 def _round_or_none(value: Any, digits: int = 6) -> float | None:
@@ -958,6 +987,20 @@ def _mark_prices(day_df: pd.DataFrame, last_prices: dict[str, float]) -> None:
         last_prices[str(row.stock_code)] = next_close_float
 
 
+def _rebalance_sell_priority(row: Any | None, position: V5Position) -> tuple[int, float, int]:
+    """Prioritize low-turnover sells: missing rows, then weak score / worse rank."""
+
+    if row is None:
+        return (0, float("-inf"), 0)
+    score = _finite_float(getattr(row, "score", None))
+    rank = getattr(row, "rank", None)
+    try:
+        rank_int = int(rank)
+    except (TypeError, ValueError):
+        rank_int = 0
+    return (1, score if score is not None else float("-inf"), -rank_int)
+
+
 def _holdings_value(
     positions: dict[str, V5Position],
     last_prices: dict[str, float],
@@ -1008,6 +1051,7 @@ def run_v5_backtest(
         candidate_pool_size = max(
             config.top_k,
             config.candidate_pool_size or config.top_k,
+            config.hold_pool_size or config.top_k,
         )
         target_df = day_df.head(min(candidate_pool_size, len(day_df)))
         if config.min_score is not None:
@@ -1015,17 +1059,24 @@ def run_v5_backtest(
         pre_gate_count = int(len(target_df))
         target_df, gate_reason_counts = _apply_trade_gates(target_df, config)
         passed_count = int(len(target_df))
-        target_df = target_df.sort_values("rank").head(config.top_k)
+        target_df = target_df.sort_values("rank")
+        hold_pool_size = max(config.top_k, config.hold_pool_size or config.top_k)
+        keep_df = target_df.head(hold_pool_size)
+        buy_target_df = target_df.head(config.top_k)
         gate_stats["candidate_rows"] += pre_gate_count
         gate_stats["passed_rows"] += passed_count
         gate_stats["selected_rows"] = int(gate_stats.get("selected_rows", 0)) + int(
-            len(target_df)
+            len(buy_target_df)
+        )
+        gate_stats["keep_rows"] = int(gate_stats.get("keep_rows", 0)) + int(
+            len(keep_df)
         )
         gate_stats["rejected_rows"] += pre_gate_count - passed_count
         for reason, count in gate_reason_counts.items():
             reason_counts = gate_stats["reason_counts"]
             reason_counts[reason] = int(reason_counts.get(reason, 0)) + int(count)
-        target_codes = set(target_df["stock_code"].astype(str).tolist())
+        target_codes = set(buy_target_df["stock_code"].astype(str).tolist())
+        keep_codes = set(keep_df["stock_code"].astype(str).tolist())
 
         protective_exited_codes: set[str] = set()
         for stock_code, position in list(positions.items()):
@@ -1047,10 +1098,19 @@ def run_v5_backtest(
             protective_exited_codes.add(stock_code)
 
         if do_rebalance:
-            for stock_code, position in list(positions.items()):
-                if stock_code in target_codes:
+            sell_candidates = [
+                (stock_code, position, day_lookup.get(stock_code))
+                for stock_code, position in list(positions.items())
+                if stock_code not in keep_codes
+            ]
+            sell_candidates.sort(
+                key=lambda item: _rebalance_sell_priority(item[2], item[1])
+            )
+            if config.max_rebalance_sells is not None:
+                sell_candidates = sell_candidates[: config.max_rebalance_sells]
+            for stock_code, position, row in sell_candidates:
+                if stock_code in keep_codes:
                     continue
-                row = day_lookup.get(stock_code)
                 proceeds, order, trade = _sell_order(
                     signal_date,
                     stock_code,
@@ -1069,11 +1129,13 @@ def run_v5_backtest(
         equity_before_buy = cash + _holdings_value(positions, last_prices)
 
         if do_rebalance:
-            buy_candidates = target_df[
-                ~target_df["stock_code"].astype(str).isin(
+            buy_candidates = buy_target_df[
+                ~buy_target_df["stock_code"].astype(str).isin(
                     set(positions.keys()) | protective_exited_codes
                 )
             ].sort_values("rank")
+            if config.max_rebalance_buys is not None:
+                buy_candidates = buy_candidates.head(config.max_rebalance_buys)
             for row in buy_candidates.itertuples(index=False):
                 if len(positions) >= config.max_positions:
                     break
@@ -1101,6 +1163,7 @@ def run_v5_backtest(
                 "equity": round(cash + holdings_value, 2),
                 "positions": len(positions),
                 "target_count": len(target_codes),
+                "keep_count": len(keep_codes),
                 "rebalanced": do_rebalance,
             }
         )
@@ -1268,6 +1331,7 @@ def build_summary(
             "candidate_rows": 0,
             "passed_rows": 0,
             "selected_rows": 0,
+            "keep_rows": 0,
             "rejected_rows": 0,
             "reason_counts": {},
         },
@@ -1280,10 +1344,14 @@ def build_summary(
         },
         "strategy_config": {
             "split": config.split,
+            "execute_profile": config.execute_profile,
             "top_k": config.top_k,
             "candidate_pool_size": config.candidate_pool_size,
+            "hold_pool_size": config.hold_pool_size,
             "max_positions": config.max_positions,
             "rebalance_every": config.rebalance_every,
+            "max_rebalance_sells": config.max_rebalance_sells,
+            "max_rebalance_buys": config.max_rebalance_buys,
             "max_position_pct": config.max_position_pct,
             "min_score": config.min_score,
             "buy_limit_offset_pct": config.buy_limit_offset_pct,
@@ -1351,8 +1419,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional pre-gate candidate pool size; defaults to --top-k.",
     )
+    parser.add_argument(
+        "--hold-pool-size",
+        type=int,
+        default=None,
+        help="Optional post-gate keep pool for existing positions; defaults to --top-k.",
+    )
     parser.add_argument("--max-positions", type=int, default=5)
     parser.add_argument("--rebalance-every", type=int, default=5)
+    parser.add_argument(
+        "--max-rebalance-sells",
+        type=int,
+        default=None,
+        help="Low-turnover guard: maximum rebalance sells per signal day.",
+    )
+    parser.add_argument(
+        "--max-rebalance-buys",
+        type=int,
+        default=None,
+        help="Low-turnover guard: maximum rebalance buys per signal day.",
+    )
+    parser.add_argument(
+        "--execute-profile",
+        choices=EXECUTE_PROFILES,
+        default="baseline",
+        help="Named backtest profile; conservative enables low-turnover guards.",
+    )
     parser.add_argument("--max-position-pct", type=float, default=0.20)
     parser.add_argument("--min-score", type=float, default=1.8)
     parser.add_argument("--buy-limit-offset-pct", type=float, default=0.0)
@@ -1561,16 +1653,23 @@ def main() -> None:
     """CLI entrypoint."""
 
     args = build_parser().parse_args()
+    apply_execute_profile(args)
     if args.initial_cash <= 0:
         raise ValueError("--initial-cash must be greater than 0")
     if args.top_k <= 0:
         raise ValueError("--top-k must be greater than 0")
     if args.candidate_pool_size is not None and args.candidate_pool_size <= 0:
         raise ValueError("--candidate-pool-size must be greater than 0")
+    if args.hold_pool_size is not None and args.hold_pool_size <= 0:
+        raise ValueError("--hold-pool-size must be greater than 0")
     if args.max_positions <= 0:
         raise ValueError("--max-positions must be greater than 0")
     if args.rebalance_every <= 0:
         raise ValueError("--rebalance-every must be greater than 0")
+    if args.max_rebalance_sells is not None and args.max_rebalance_sells < 0:
+        raise ValueError("--max-rebalance-sells must be non-negative")
+    if args.max_rebalance_buys is not None and args.max_rebalance_buys < 0:
+        raise ValueError("--max-rebalance-buys must be non-negative")
     if not 0 < args.max_position_pct <= 1:
         raise ValueError("--max-position-pct must be between 0 and 1")
     if args.batch_size <= 0:
@@ -1694,8 +1793,11 @@ def main() -> None:
         initial_cash=args.initial_cash,
         top_k=args.top_k,
         candidate_pool_size=args.candidate_pool_size,
+        hold_pool_size=args.hold_pool_size,
         max_positions=args.max_positions,
         rebalance_every=args.rebalance_every,
+        max_rebalance_sells=args.max_rebalance_sells,
+        max_rebalance_buys=args.max_rebalance_buys,
         max_position_pct=args.max_position_pct,
         min_score=args.min_score,
         buy_limit_offset_pct=args.buy_limit_offset_pct,
@@ -1729,6 +1831,7 @@ def main() -> None:
         stop_loss_pct=args.stop_loss_pct,
         take_profit_pct=args.take_profit_pct,
         max_holding_days=args.max_holding_days,
+        execute_profile=args.execute_profile,
     )
     equity_curve, orders, trades, summary = run_v5_backtest(signal_df, config)
     if args.signals_csv is None:
